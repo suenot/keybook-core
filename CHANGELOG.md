@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-14
+
+### Changed
+- Licensed under the Unlicense (public domain); the manifest said MIT by mistake. LICENSE added.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

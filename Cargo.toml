@@ -1,10 +1,10 @@
 [package]
 name = "keybook-core"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 
 description = "KeyBook vault core: encrypted entries on top of fnox (age)"
-license = "MIT"
+license = "Unlicense"
 
 [lib]
 name = "keybook_core"

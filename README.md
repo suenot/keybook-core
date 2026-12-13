@@ -11,7 +11,7 @@ Vault core of KeyBook (password and secrets manager for traders and algo traders
 
 ```sh
 keybook init                      # create vault + identity
-keybook import-lastpass export.csv # prints counters only
+keybook import export.csv          # any supported file, prints counters only
 keybook list                      # id, kind, folder, name (no secrets)
 keybook rm <id>
 keybook status
@@ -47,3 +47,7 @@ Limits, plainly: the fingerprint gate protects the MCP interface. It does not ma
 ## Test
 
 `cargo test`
+
+## License
+
+Public domain under the [Unlicense](LICENSE).
