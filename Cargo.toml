@@ -1,0 +1,28 @@
+[package]
+name = "keybook-core"
+version = "0.1.0"
+edition = "2024"
+
+description = "KeyBook vault core: encrypted entries on top of fnox (age)"
+license = "MIT"
+
+[lib]
+name = "keybook_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keybook"
+path = "src/main.rs"
+
+[dependencies]
+age = "0.13.0"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+csv = "1.4.0"
+getrandom = "0.4.4"
+hex = "0.4.3"
+security-framework = "3.7.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
