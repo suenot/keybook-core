@@ -24,6 +24,10 @@ enum Cmd {
     List,
     /// Print the vault private key (recovery key). Run it yourself in a terminal; store the output offline.
     RecoveryKey,
+    /// Import a file from another password manager or browser (type is detected from the content).
+    Import { path: std::path::PathBuf },
+    /// Export the vault as plaintext (csv, bitwarden-csv, json, otpauth). Needs a fingerprint.
+    Export { format: String, path: std::path::PathBuf },
     /// Run the MCP server on stdio for agents (Claude Code and others). Secrets need a fingerprint.
     Mcp,
     /// Show the access log of the MCP server (no secret values are ever logged).
@@ -64,6 +68,22 @@ fn main() -> Result<()> {
             for e in vault.list()? {
                 println!("{}\t{:?}\t{}\t{}", e.id, e.kind, e.folder, e.name);
             }
+        }
+        Cmd::Import { path } => {
+            let r = keybook_core::import::import_file(&vault, &path)?;
+            println!("source: {}", r.source);
+            println!("rows: {}", r.rows);
+            println!("imported: {}", r.imported);
+            println!("2fa_attached_to_logins: {}", r.merged_2fa);
+            println!("duplicates_in_file: {}", r.duplicates);
+            println!("already_in_vault: {}", r.already_in_vault);
+            println!("skipped: {}", r.skipped);
+        }
+        Cmd::Export { format, path } => {
+            keybook_core::auth::confirm_fingerprint("export every password in plain text").map_err(|e| anyhow::anyhow!("{e}"))?;
+            let n = keybook_core::export::write_file(&vault.list()?, &format, &path)?;
+            println!("exported: {n}");
+            println!("warning: the file is plain text. Delete it when you are done.");
         }
         Cmd::Mcp => keybook_core::mcp::Server::new(vault).serve()?,
         Cmd::Audit => {

@@ -2,6 +2,8 @@
 pub mod auth;
 pub mod authenticator;
 pub mod identity;
+pub mod export;
+pub mod import;
 pub mod lastpass;
 pub mod mcp;
 pub mod model;

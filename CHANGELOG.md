@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
+### Added
+- `keybook import <file>`: one importer that detects the file by content. Browsers (Chrome, Edge, Brave, Firefox, Safari, Yandex), 1Password, Bitwarden (CSV and JSON), LastPass, KeePass and any CSV with name/url/username/password columns. 2FA: otpauth links, Google Authenticator export links, Aegis JSON. Entries already in the vault (same site, user and password) are skipped, so re-importing is safe.
+- `keybook export <csv|bitwarden-csv|json|otpauth> <file>`: plain-text export, confirmed with Touch ID, file created with mode 0600.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

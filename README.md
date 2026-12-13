@@ -20,6 +20,15 @@ keybook recovery-key
 
 Env: `KEYBOOK_HOME` (vault dir, default `~/Library/Application Support/KeyBook`), `KEYBOOK_FNOX` (fnox binary), `KEYBOOK_IDENTITY_FILE` (file identity store, tests only).
 
+## Import and export
+
+```sh
+keybook import <file>                     # type detected from the content; prints counters only
+keybook export <csv|bitwarden-csv|json|otpauth> <file>   # Touch ID, plain-text file, mode 0600
+```
+
+Import reads Chrome/Edge/Brave/Firefox/Safari/Yandex CSV, 1Password, Bitwarden (CSV, JSON), LastPass, KeePass, generic CSV, otpauth links, Google Authenticator export links and Aegis plain JSON. Anything already in the vault (same site, user, password) is skipped.
+
 ## MCP server for agents
 
 `keybook mcp` speaks MCP over stdio. Connect it to Claude Code:
