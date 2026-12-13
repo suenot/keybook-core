@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- README with an animated header, links and the design notes grouped.
+
 ## [0.4.1] - 2026-12-14
 
 ### Changed

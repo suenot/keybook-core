@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="KeyBook: passwords for people who trade. The encrypted vault file turns into entry names when opened with your key.">
+<title>KeyBook</title>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f1217"/><stop offset="1" stop-color="#090b0e"/></linearGradient>
+<radialGradient id="glow" cx="0.78" cy="0.2" r="0.6"><stop offset="0" stop-color="#b9f34c" stop-opacity=".10"/><stop offset="1" stop-color="#b9f34c" stop-opacity="0"/></radialGradient>
+<clipPath id="n0"><rect x="850" y="122" height="40"><animate attributeName="width" values="0;0;321.6;321.6;0;0" keyTimes="0.0000;0.0750;0.1833;0.6333;0.7083;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath>
+<clipPath id="c0"><rect y="122" height="40"><animate attributeName="x" values="850;850;1171.6;1171.6;850;850" keyTimes="0.0000;0.0750;0.1833;0.6333;0.7083;1.0000" dur="12s" repeatCount="indefinite"/><animate attributeName="width" values="321.6;321.6;0;0;321.6;321.6" keyTimes="0.0000;0.0750;0.1833;0.6333;0.7083;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath><clipPath id="n1"><rect x="850" y="184" height="40"><animate attributeName="width" values="0;0;321.6;321.6;0;0" keyTimes="0.0000;0.1067;0.2150;0.6517;0.7267;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath>
+<clipPath id="c1"><rect y="184" height="40"><animate attributeName="x" values="850;850;1171.6;1171.6;850;850" keyTimes="0.0000;0.1067;0.2150;0.6517;0.7267;1.0000" dur="12s" repeatCount="indefinite"/><animate attributeName="width" values="321.6;321.6;0;0;321.6;321.6" keyTimes="0.0000;0.1067;0.2150;0.6517;0.7267;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath><clipPath id="n2"><rect x="850" y="246" height="40"><animate attributeName="width" values="0;0;321.6;321.6;0;0" keyTimes="0.0000;0.1383;0.2467;0.6700;0.7450;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath>
+<clipPath id="c2"><rect y="246" height="40"><animate attributeName="x" values="850;850;1171.6;1171.6;850;850" keyTimes="0.0000;0.1383;0.2467;0.6700;0.7450;1.0000" dur="12s" repeatCount="indefinite"/><animate attributeName="width" values="321.6;321.6;0;0;321.6;321.6" keyTimes="0.0000;0.1383;0.2467;0.6700;0.7450;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath><clipPath id="n3"><rect x="850" y="308" height="40"><animate attributeName="width" values="0;0;321.6;321.6;0;0" keyTimes="0.0000;0.1700;0.2783;0.6883;0.7633;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath>
+<clipPath id="c3"><rect y="308" height="40"><animate attributeName="x" values="850;850;1171.6;1171.6;850;850" keyTimes="0.0000;0.1700;0.2783;0.6883;0.7633;1.0000" dur="12s" repeatCount="indefinite"/><animate attributeName="width" values="321.6;321.6;0;0;321.6;321.6" keyTimes="0.0000;0.1700;0.2783;0.6883;0.7633;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath><clipPath id="n4"><rect x="850" y="370" height="40"><animate attributeName="width" values="0;0;321.6;321.6;0;0" keyTimes="0.0000;0.2017;0.3100;0.7067;0.7817;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath>
+<clipPath id="c4"><rect y="370" height="40"><animate attributeName="x" values="850;850;1171.6;1171.6;850;850" keyTimes="0.0000;0.2017;0.3100;0.7067;0.7817;1.0000" dur="12s" repeatCount="indefinite"/><animate attributeName="width" values="321.6;321.6;0;0;321.6;321.6" keyTimes="0.0000;0.2017;0.3100;0.7067;0.7817;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath><clipPath id="n5"><rect x="850" y="432" height="40"><animate attributeName="width" values="0;0;321.6;321.6;0;0" keyTimes="0.0000;0.2333;0.3417;0.7250;0.8000;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath>
+<clipPath id="c5"><rect y="432" height="40"><animate attributeName="x" values="850;850;1171.6;1171.6;850;850" keyTimes="0.0000;0.2333;0.3417;0.7250;0.8000;1.0000" dur="12s" repeatCount="indefinite"/><animate attributeName="width" values="321.6;321.6;0;0;321.6;321.6" keyTimes="0.0000;0.2333;0.3417;0.7250;0.8000;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath><clipPath id="n6"><rect x="850" y="494" height="40"><animate attributeName="width" values="0;0;321.6;321.6;0;0" keyTimes="0.0000;0.2650;0.3733;0.7433;0.8183;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath>
+<clipPath id="c6"><rect y="494" height="40"><animate attributeName="x" values="850;850;1171.6;1171.6;850;850" keyTimes="0.0000;0.2650;0.3733;0.7433;0.8183;1.0000" dur="12s" repeatCount="indefinite"/><animate attributeName="width" values="321.6;321.6;0;0;321.6;321.6" keyTimes="0.0000;0.2650;0.3733;0.7433;0.8183;1.0000" dur="12s" repeatCount="indefinite"/></rect></clipPath>
+</defs>
+<style>
+text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.h{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-weight:700}
+.sub{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.id{font-size:14px;fill:#8d96a3}
+.cipher{font-size:22px;fill:#5d6674}
+.name{font-size:22px;fill:#e9edf2;font-weight:600}
+.chip{font-size:15px;fill:#c8d0da}
+.cap{font-size:15px;fill:#8d96a3}
+</style>
+<rect width="1280" height="640" rx="28" fill="url(#bg)"/>
+<rect width="1280" height="640" rx="28" fill="url(#glow)"/>
+<rect x=".5" y=".5" width="1279" height="639" rx="27.5" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
+
+<g transform="translate(84 92)">
+<circle cx="36" cy="36" r="36" fill="#000"/><circle cx="36" cy="26" r="11" fill="#f78ca0"/><path d="M36 38l-12 28h24z" fill="#8cf5a0"/>
+</g>
+<text x="84" y="236" class="h" font-size="76" fill="#f3f5f8">KeyBook</text>
+<text x="86" y="292" class="sub" font-size="30" fill="#b9c1cc">Passwords for people who trade.</text>
+<text x="86" y="352" class="sub" font-size="20" fill="#8d96a3">Logins, API keys, 2FA codes and notes,</text>
+<text x="86" y="380" class="sub" font-size="20" fill="#8d96a3">encrypted on your Mac. The key never leaves it.</text>
+
+<g transform="translate(86 432)">
+<rect width="96" height="34" rx="17" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".14"/><text x="48" y="22.5" text-anchor="middle" class="chip">age</text>
+<rect x="108" width="132" height="34" rx="17" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".14"/><text x="174" y="22.5" text-anchor="middle" class="chip">Touch ID</text>
+<rect x="252" width="86" height="34" rx="17" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".14"/><text x="295" y="22.5" text-anchor="middle" class="chip">MCP</text>
+<rect x="350" width="86" height="34" rx="17" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".14"/><text x="393" y="22.5" text-anchor="middle" class="chip">2FA</text>
+</g>
+<text x="86" y="540" class="sub" font-size="18" fill="#b9f34c">Open source · public domain</text>
+
+<rect x="664" y="60" width="516" height="520" rx="20" fill="#0b0d11" stroke="#ffffff" stroke-opacity=".10"/>
+<circle cx="688" cy="90" r="6" fill="#ff5f57"/><circle cx="708" cy="90" r="6" fill="#febc2e"/><circle cx="728" cy="90" r="6" fill="#28c840"/>
+<text x="760" y="95" class="cap">fnox.toml</text>
+<line x1="724" y1="170" x2="1181.6" y2="170" stroke="#ffffff" stroke-opacity=".07"/>
+<text x="724" y="150" class="id">KB_486349</text>
+<text x="850" y="150" class="cipher" clip-path="url(#c0)">P6n7D2XDE++icjmxxae2XeFv</text>
+<text x="850" y="150" class="name" clip-path="url(#n0)">Binance · main</text><line x1="724" y1="232" x2="1181.6" y2="232" stroke="#ffffff" stroke-opacity=".07"/>
+<text x="724" y="212" class="id">KB_9A1C07</text>
+<text x="850" y="212" class="cipher" clip-path="url(#c1)">1WL+HddGHnxFm7RlWUgtTK3o</text>
+<text x="850" y="212" class="name" clip-path="url(#n1)">Bybit · derivatives</text><line x1="724" y1="294" x2="1181.6" y2="294" stroke="#ffffff" stroke-opacity=".07"/>
+<text x="724" y="274" class="id">KB_E7305B</text>
+<text x="850" y="274" class="cipher" clip-path="url(#c2)">Y/fLQ6lfLbLAswJiv4Xao1ge</text>
+<text x="850" y="274" class="name" clip-path="url(#n2)">Interactive Brokers</text><line x1="724" y1="356" x2="1181.6" y2="356" stroke="#ffffff" stroke-opacity=".07"/>
+<text x="724" y="336" class="id">KB_1D6F42</text>
+<text x="850" y="336" class="cipher" clip-path="url(#c3)">y9U4NR8tNDS0wNgwaVWN3Nrs</text>
+<text x="850" y="336" class="name" clip-path="url(#n3)">Kraken · cold</text><line x1="724" y1="418" x2="1181.6" y2="418" stroke="#ffffff" stroke-opacity=".07"/>
+<text x="724" y="398" class="id">KB_B28E5F</text>
+<text x="850" y="398" class="cipher" clip-path="url(#c4)">cRhVGYdw3xOrlEv0k2Dvb/6M</text>
+<text x="850" y="398" class="name" clip-path="url(#n4)">OKX · sub-account 3</text><line x1="724" y1="480" x2="1181.6" y2="480" stroke="#ffffff" stroke-opacity=".07"/>
+<text x="724" y="460" class="id">KB_70C4D9</text>
+<text x="850" y="460" class="cipher" clip-path="url(#c5)">S2z/8B4P+P71pjXLBAIwFXf/</text>
+<text x="850" y="460" class="name" clip-path="url(#n5)">Hetzner Cloud</text><line x1="724" y1="542" x2="1181.6" y2="542" stroke="#ffffff" stroke-opacity=".07"/>
+<text x="724" y="522" class="id">KB_C5A318</text>
+<text x="850" y="522" class="cipher" clip-path="url(#c6)">MjgaiDrPcLvvbH6FlJ2XodRV</text>
+<text x="850" y="522" class="name" clip-path="url(#n6)">Telegram bot · alerts</text>
+<g>
+<text x="688" y="612" class="cap" fill="#8d96a3">on disk: age ciphertext<animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0.0000;0.2000;0.2667;0.7167;0.7833;1.0000" dur="12s" repeatCount="indefinite"/></text>
+<text x="688" y="612" class="cap" style="fill:#b9f34c">in the app: only with your key<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0.0000;0.2000;0.2667;0.7167;0.7833;1.0000" dur="12s" repeatCount="indefinite"/></text>
+<g transform="translate(1130 606)">
+<circle r="9" fill="none" stroke="#b9f34c" stroke-width="2"><animate attributeName="r" values="9;9;30;9;9" keyTimes="0.0000;0.0333;0.1167;0.1250;1.0000" dur="12s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;0.9;0;0;0" keyTimes="0.0000;0.0333;0.1167;0.1250;1.0000" dur="12s" repeatCount="indefinite"/></circle>
+<circle r="5" fill="#b9f34c"/>
+</g>
+</g>
+</svg>

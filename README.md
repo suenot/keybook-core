@@ -1,6 +1,16 @@
-# keybook-core
+<p align="center"><img src="docs/hero.svg" alt="KeyBook: passwords for people who trade." width="100%"></p>
 
-Vault core of KeyBook (password and secrets manager for traders and algo traders).
+# keybook-core: the vault behind KeyBook
+
+[![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/github/v/tag/suenot/keybook-core?label=version&color=b9f34c)](CHANGELOG.md)
+[![Site](https://img.shields.io/badge/site-keybook.marketmaker.cc-black)](https://keybook.marketmaker.cc)
+
+The Rust library and `keybook` command-line tool under [KeyBook](https://keybook.marketmaker.cc), a password and secrets manager for traders: encrypted entries, TOTP codes, importers for browsers and other managers, and an MCP server that releases secrets to agents only after Touch ID. The Mac app is [keybook-app](https://github.com/suenot/keybook-app).
+
+**[Website](https://keybook.marketmaker.cc)** | **[Mac app](https://github.com/suenot/keybook-app)** | **[Changelog](CHANGELOG.md)** | **[Telegram](https://t.me/suenot)**
+
+## Design
 
 - Entries (logins and notes) are JSON blobs, age-encrypted and stored by [fnox](https://github.com/jdx/fnox) under keys `KB_<id>`. Nothing readable sits in `fnox.toml`: names, URLs and usernames are encrypted too.
 - The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`), never next to the vault. `keybook recovery-key` prints it for an offline backup.
