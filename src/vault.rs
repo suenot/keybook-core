@@ -153,6 +153,17 @@ impl Vault {
         Ok(e)
     }
 
+    /// Import an Authenticator export: attach to matching logins, add the rest to the 2FA folder.
+    pub fn import_authenticator(&self, path: &Path) -> Result<(crate::authenticator::ParseStats, crate::authenticator::MergeStats)> {
+        let (accounts, ps) = crate::authenticator::parse(path)?;
+        let existing = self.list()?;
+        let (to_write, ms) = crate::authenticator::plan(&existing, &accounts);
+        if !to_write.is_empty() {
+            self.put_many(&to_write)?;
+        }
+        Ok((ps, ms))
+    }
+
     pub fn delete(&self, id: &str) -> Result<()> {
         let key = format!("{KEY_PREFIX}{}", id.to_uppercase());
         let mut c = self.fnox()?;

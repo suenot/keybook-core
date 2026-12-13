@@ -18,6 +18,8 @@ enum Cmd {
     Status,
     /// Import a LastPass CSV export. Prints counters only.
     ImportLastpass { path: PathBuf },
+    /// Import an Authenticator (Chrome extension) text export of otpauth links. Prints counters only.
+    ImportAuthenticator { path: PathBuf },
     /// List entries as id, kind, folder, name (no secrets).
     List,
     /// Print the vault private key (recovery key). Run it yourself in a terminal; store the output offline.
@@ -47,6 +49,12 @@ fn main() -> Result<()> {
             vault.put_many(&entries)?;
             println!("rows: {}\nimported: {}\nduplicates: {}\nskipped_empty: {}", stats.rows, stats.imported, stats.duplicates, stats.skipped_empty);
             println!("entries in vault: {}", vault.list()?.len());
+        }
+        Cmd::ImportAuthenticator { path } => {
+            let (p, m) = vault.import_authenticator(&path)?;
+            println!("lines: {}\nparsed: {}\ninvalid: {}\nduplicates: {}", p.lines, p.parsed, p.invalid, p.duplicates);
+            println!("merged_into_existing_logins: {}\nadded_to_2fa_folder: {}\nalready_present: {}", m.merged, m.added, m.already_present);
+            println!("entries with 2fa in vault: {}", vault.list()?.iter().filter(|e| !e.totp.trim().is_empty()).count());
         }
         Cmd::List => {
             for e in vault.list()? {

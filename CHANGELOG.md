@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- TOTP (RFC 6238) from an otpauth link or a bare base32 secret: SHA-1/256/512, 6 to 8 digits, any period. Tested against the RFC vectors.
+- Import of an Authenticator (Chrome extension) text export: codes attach to a matching login (same user, same service, no 2FA yet) or go to a new entry in the 2FA folder. Re-running changes nothing. `keybook import-authenticator`, counters only.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
