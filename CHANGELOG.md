@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Added
+- Linux builds. The vault key goes to the Secret Service (GNOME Keyring, KWallet) and the agent fingerprint gate runs through fprintd; without either, secrets stay locked (fail closed). The Linux paths are built and unit-tested in CI but not tried on a real fingerprint reader yet.
+- GitHub Actions CI: tests and release build on macOS and Linux.
+- The vault folder on Linux is `$XDG_DATA_HOME/keybook` (default `~/.local/share/keybook`).
+
 ### Changed
 - README with an animated header, links and the design notes grouped.
 

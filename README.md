@@ -54,6 +54,10 @@ claude mcp add --scope user keybook -- ~/.local/bin/keybook mcp
 
 Limits, plainly: the fingerprint gate protects the MCP interface. It does not make the Mac a sandbox: a program running as you can still ask the Keychain for the vault key, and macOS then asks you to allow it. The test hook `KEYBOOK_TEST_AUTH` exists in debug builds only.
 
+## Linux
+
+The same CLI and MCP server build on Linux (needs `libdbus-1-dev` and `pkg-config` to compile). The vault key is stored in the Secret Service (GNOME Keyring or KWallet), and the fingerprint gate calls `fprintd-verify`; if either is missing, secrets stay locked. This path is tested in CI but not yet on a real fingerprint reader. The vault lives in `$XDG_DATA_HOME/keybook`.
+
 ## Test
 
 `cargo test`
