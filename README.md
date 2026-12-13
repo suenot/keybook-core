@@ -20,6 +20,21 @@ keybook recovery-key
 
 Env: `KEYBOOK_HOME` (vault dir, default `~/Library/Application Support/KeyBook`), `KEYBOOK_FNOX` (fnox binary), `KEYBOOK_IDENTITY_FILE` (file identity store, tests only).
 
+## MCP server for agents
+
+`keybook mcp` speaks MCP over stdio. Connect it to Claude Code:
+
+```sh
+claude mcp add --scope user keybook -- ~/.local/bin/keybook mcp
+```
+
+- `find_entries`: names, folders, sites, usernames and which secrets exist. No secret values, no fingerprint.
+- `get_secret` (password, totp_code, totp_secret, notes): the user confirms with **Touch ID** on the Mac every time, the agent's stated reason is shown in the prompt. Biometrics only, no password fallback. No fingerprint, no value.
+- Three refused requests in a row pause secret access for five minutes; prompts are at least two seconds apart.
+- `keybook audit` shows the access log (`audit.log` in the vault folder: time in µs, client, entry id, field, result, reason; never a value).
+
+Limits, plainly: the fingerprint gate protects the MCP interface. It does not make the Mac a sandbox: a program running as you can still ask the Keychain for the vault key, and macOS then asks you to allow it. The test hook `KEYBOOK_TEST_AUTH` exists in debug builds only.
+
 ## Test
 
 `cargo test`

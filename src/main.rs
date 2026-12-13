@@ -24,6 +24,10 @@ enum Cmd {
     List,
     /// Print the vault private key (recovery key). Run it yourself in a terminal; store the output offline.
     RecoveryKey,
+    /// Run the MCP server on stdio for agents (Claude Code and others). Secrets need a fingerprint.
+    Mcp,
+    /// Show the access log of the MCP server (no secret values are ever logged).
+    Audit,
     /// Delete one entry by id.
     Rm { id: String },
 }
@@ -60,6 +64,11 @@ fn main() -> Result<()> {
             for e in vault.list()? {
                 println!("{}\t{:?}\t{}\t{}", e.id, e.kind, e.folder, e.name);
             }
+        }
+        Cmd::Mcp => keybook_core::mcp::Server::new(vault).serve()?,
+        Cmd::Audit => {
+            let p = vault.dir().join("audit.log");
+            print!("{}", std::fs::read_to_string(p).unwrap_or_default());
         }
         Cmd::RecoveryKey => println!("{}", vault.recovery_key()?),
         Cmd::Rm { id } => vault.delete(&id)?,

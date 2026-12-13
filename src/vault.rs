@@ -25,7 +25,8 @@ pub fn find_fnox() -> PathBuf {
     if let Some(p) = std::env::var_os("KEYBOOK_FNOX") {
         return p.into();
     }
-    if let Ok(exe) = std::env::current_exe() {
+    // canonicalize: a symlink in ~/.local/bin must still find the fnox that sits next to the real binary
+    if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()) {
         if let Some(side) = exe.parent().map(|d| d.join("fnox")) {
             if side.is_file() {
                 return side;

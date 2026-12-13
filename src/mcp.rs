@@ -1,0 +1,229 @@
+//! MCP server (stdio, JSON-RPC 2.0) for agents. Names and metadata are listed freely;
+//! every secret value needs a fingerprint confirmed on this Mac at that moment.
+use crate::auth::{self, AuthError};
+use crate::model::{now_us, Entry, Kind};
+use crate::totp;
+use crate::vault::Vault;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
+
+const PROTOCOL: &str = "2025-06-18";
+const MAX_DENIALS: u32 = 3;
+const LOCKOUT: Duration = Duration::from_secs(300);
+const MIN_GAP: Duration = Duration::from_secs(2);
+
+struct Guard {
+    denials: u32,
+    locked_until: Option<Instant>,
+    last_prompt: Option<Instant>,
+}
+
+pub struct Server {
+    vault: Vault,
+    client: String,
+    guard: Guard,
+}
+
+fn clean(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+fn text_result(text: String, is_error: bool) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
+}
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "find_entries",
+            "description": "List vault entries (name, folder, kind, site, username, which secrets exist). Never returns secret values and needs no fingerprint.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Match on name, site, username or folder" },
+                "folder": { "type": "string" },
+                "kind": { "type": "string", "enum": ["login", "note"] },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+            } }
+        },
+        {
+            "name": "get_secret",
+            "description": "Get one secret value of an entry. The user must confirm with their fingerprint on the Mac each time; without it nothing is returned. Say why you need it in 'reason': the user sees it in the prompt.",
+            "inputSchema": { "type": "object", "required": ["id", "field", "reason"], "properties": {
+                "id": { "type": "string", "description": "Entry id from find_entries" },
+                "field": { "type": "string", "enum": ["password", "totp_code", "totp_secret", "notes"] },
+                "reason": { "type": "string", "maxLength": 140, "description": "Short, honest reason shown to the user" }
+            } }
+        }
+    ])
+}
+
+impl Server {
+    pub fn new(vault: Vault) -> Self {
+        Server { vault, client: "an agent".into(), guard: Guard { denials: 0, locked_until: None, last_prompt: None } }
+    }
+
+    fn audit(&self, tool: &str, id: &str, field: &str, result: &str, reason: &str) {
+        let line = json!({ "ts_us": now_us(), "client": self.client, "tool": tool, "id": id, "field": field, "result": result, "reason": reason });
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(self.vault.dir().join("audit.log")) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn find(&self, args: &Value) -> Result<Value> {
+        let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        let folder = args.get("folder").and_then(Value::as_str).map(str::to_lowercase);
+        let kind = args.get("kind").and_then(Value::as_str);
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
+        let rows: Vec<Value> = self
+            .vault
+            .list()?
+            .into_iter()
+            .filter(|e| match kind { Some("login") => e.kind == Kind::Login, Some("note") => e.kind == Kind::Note, _ => true })
+            .filter(|e| folder.as_ref().is_none_or(|f| e.folder.to_lowercase() == *f))
+            .filter(|e| q.is_empty() || format!("{} {} {} {}", e.name, e.url, e.username, e.folder).to_lowercase().contains(&q))
+            .take(limit)
+            .map(|e| json!({
+                "id": e.id, "name": e.name, "folder": e.folder,
+                "kind": if e.kind == Kind::Note { "note" } else { "login" },
+                "url": e.url, "username": e.username,
+                "has_password": !e.password.is_empty(), "has_totp": !e.totp.trim().is_empty(), "has_notes": !e.notes.is_empty(),
+            }))
+            .collect();
+        self.audit("find_entries", "", "", "listed", "");
+        Ok(text_result(serde_json::to_string_pretty(&rows)?, false))
+    }
+
+    fn reveal(&mut self, args: &Value) -> Result<Value> {
+        let id = args.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let field = args.get("field").and_then(Value::as_str).unwrap_or("").to_string();
+        let reason = clean(args.get("reason").and_then(Value::as_str).unwrap_or(""), 140);
+        if id.is_empty() || !["password", "totp_code", "totp_secret", "notes"].contains(&field.as_str()) {
+            return Ok(text_result("Give an entry id and a field: password, totp_code, totp_secret or notes.".into(), true));
+        }
+        if reason.trim().is_empty() {
+            return Ok(text_result("Give a short reason: the user sees it in the fingerprint prompt.".into(), true));
+        }
+        let now = Instant::now();
+        if let Some(until) = self.guard.locked_until {
+            if now < until {
+                self.audit("get_secret", &id, &field, "locked", &reason);
+                return Ok(text_result("Too many refused requests. Secret access is paused for a few minutes.".into(), true));
+            }
+            self.guard.locked_until = None;
+            self.guard.denials = 0;
+        }
+        if self.guard.last_prompt.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
+            return Ok(text_result("Wait a moment before asking again.".into(), true));
+        }
+        let entry: Option<Entry> = self.vault.list()?.into_iter().find(|e| e.id == id);
+        let Some(entry) = entry else {
+            return Ok(text_result("No entry with that id. Use find_entries.".into(), true));
+        };
+        let value = match field.as_str() {
+            "password" => entry.password.clone(),
+            "notes" => entry.notes.clone(),
+            "totp_secret" => entry.totp.clone(),
+            _ => String::new(),
+        };
+        if field != "totp_code" && value.is_empty() {
+            return Ok(text_result(format!("This entry has no {field}."), true));
+        }
+        if field == "totp_code" && entry.totp.trim().is_empty() {
+            return Ok(text_result("This entry has no two-factor secret.".into(), true));
+        }
+        let label = match field.as_str() { "totp_code" => "one-time code", "totp_secret" => "one-time secret", f => f };
+        let prompt = format!("{} wants the {} of \"{}\". Reason: {}", clean(&self.client, 40), label, clean(&entry.name, 60), reason);
+        self.guard.last_prompt = Some(Instant::now());
+        match auth::confirm_fingerprint(&prompt) {
+            Ok(()) => {
+                self.guard.denials = 0;
+                self.audit("get_secret", &id, &field, "granted", &reason);
+                if field == "totp_code" {
+                    match totp::code_now(&entry.totp) {
+                        Ok(c) => Ok(text_result(format!("{} (valid for {} more seconds)", c.code, c.remaining), false)),
+                        Err(_) => Ok(text_result("The stored one-time secret cannot be read.".into(), true)),
+                    }
+                } else {
+                    Ok(text_result(value, false))
+                }
+            }
+            Err(e) => {
+                let kind = match e { AuthError::Unavailable(_) => "unavailable", AuthError::Denied(_) => "denied" };
+                if matches!(e, AuthError::Denied(_)) {
+                    self.guard.denials += 1;
+                    if self.guard.denials >= MAX_DENIALS {
+                        self.guard.locked_until = Some(Instant::now() + LOCKOUT);
+                    }
+                }
+                self.audit("get_secret", &id, &field, kind, &reason);
+                Ok(text_result(format!("Access denied: {e}. No secret was released."), true))
+            }
+        }
+    }
+
+    fn handle(&mut self, req: &Value) -> Option<Value> {
+        let method = req.get("method").and_then(Value::as_str)?;
+        let id = req.get("id").cloned();
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+        let result: Result<Value, (i64, String)> = match method {
+            "initialize" => {
+                if let Some(n) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+                    self.client = clean(n, 40);
+                }
+                let proto = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL).to_string();
+                Ok(json!({
+                    "protocolVersion": proto,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "keybook", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": "KeyBook vault. find_entries lists names; get_secret releases a value only after the user confirms with their fingerprint."
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let r = match name {
+                    "find_entries" => self.find(&args),
+                    "get_secret" => self.reveal(&args),
+                    _ => return id.map(|i| json!({ "jsonrpc": "2.0", "id": i, "error": { "code": -32602, "message": "unknown tool" } })),
+                };
+                match r {
+                    Ok(v) => Ok(v),
+                    Err(e) => Ok(text_result(format!("Vault error: {}", clean(&e.to_string(), 200)), true)),
+                }
+            }
+            m if m.starts_with("notifications/") => return None,
+            _ => Err((-32601, "method not found".into())),
+        };
+        let id = id?;
+        Some(match result {
+            Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+            Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+        })
+    }
+
+    /// Runs until stdin closes. Logs go to stderr only; stdout carries protocol messages.
+    pub fn serve(&mut self) -> Result<()> {
+        let stdin = std::io::stdin();
+        let mut out = std::io::stdout().lock();
+        for line in stdin.lock().lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } }))?;
+                out.flush()?;
+                continue;
+            };
+            if let Some(resp) = self.handle(&req) {
+                writeln!(out, "{resp}")?;
+                out.flush()?;
+            }
+        }
+        Ok(())
+    }
+}

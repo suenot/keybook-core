@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Added
+- `keybook mcp`: MCP server (stdio) for agents. `find_entries` lists metadata; `get_secret` releases a password, note or one-time code only after a Touch ID confirmation each time. Lockout after three refusals, audit log, `keybook audit`.
+- Fingerprint module on LocalAuthentication, biometrics only (no password fallback).
+
+### Fixed
+- The bundled fnox is found when keybook is started through a symlink.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
