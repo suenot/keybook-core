@@ -17,7 +17,11 @@ pub fn default_dir() -> PathBuf {
         return p.into();
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support/KeyBook")
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/KeyBook")
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join("keybook")
+    }
 }
 
 /// fnox binary: `KEYBOOK_FNOX`, else a `fnox` next to this executable (app sidecar), else `fnox` on PATH.

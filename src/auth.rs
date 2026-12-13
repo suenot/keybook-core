@@ -70,10 +70,52 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Linux: the fingerprint is checked by fprintd (`fprintd-verify`). Fails closed when it is missing,
+/// no finger is enrolled, or the scan does not match. Not covered by tests on a real sensor.
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::AuthError;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    pub fn confirm(reason: &str) -> Result<(), AuthError> {
+        eprintln!("KeyBook: {reason}. Touch the fingerprint reader.");
+        let mut child = Command::new("fprintd-verify")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| AuthError::Unavailable(format!("fprintd-verify not found ({e}); install fprintd and enroll a finger")))?;
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) if start.elapsed() > Duration::from_secs(60) => {
+                    let _ = child.kill();
+                    return Err(AuthError::Denied("timed out".into()));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Err(AuthError::Unavailable(e.to_string())),
+            }
+        };
+        let mut out = String::new();
+        if let Some(mut so) = child.stdout.take() {
+            let _ = so.read_to_string(&mut out);
+        }
+        if status.success() && out.contains("verify-match") {
+            Ok(())
+        } else if out.contains("no-enrolled-prints") || out.contains("no devices") {
+            Err(AuthError::Unavailable("no fingerprint enrolled or no reader found".into()))
+        } else {
+            Err(AuthError::Denied("fingerprint did not match".into()))
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
     use super::AuthError;
     pub fn confirm(_reason: &str) -> Result<(), AuthError> {
-        Err(AuthError::Unavailable("fingerprint confirmation needs macOS".into()))
+        Err(AuthError::Unavailable("fingerprint confirmation is not supported on this platform".into()))
     }
 }

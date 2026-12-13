@@ -17,19 +17,26 @@ path = "src/main.rs"
 [dependencies]
 age = "0.13.0"
 anyhow = "1.0.105"
-block2 = "0.6.2"
 clap = { version = "4.6.10", features = ["derive"] }
 csv = "1.4.0"
 data-encoding = "2.11.1"
 getrandom = "0.4.4"
 hex = "0.4.3"
 hmac = "0.13.0"
-objc2 = "0.6.5"
-objc2-foundation = "0.3.2"
-objc2-local-authentication = { version = "0.3.2", features = ["block2"] }
-security-framework = "3.7.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
+
+# Apple system services: Keychain for the key, LocalAuthentication for Touch ID.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-local-authentication = { version = "0.3.2", features = ["block2"] }
+security-framework = "3.7.0"
+
+# Linux: the key goes to the Secret Service (GNOME Keyring, KWallet), the fingerprint through fprintd.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "vendored", "crypto-rust"] }
