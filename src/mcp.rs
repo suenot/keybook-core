@@ -26,8 +26,39 @@ pub struct Server {
     guard: Guard,
 }
 
+/// Text that came from the agent or the vault and goes into the fingerprint prompt or the log:
+/// no control or invisible direction characters, and no double quotes, so it cannot close the
+/// quotation marks around it and fake the shape of the prompt.
 fn clean(s: &str, max: usize) -> String {
-    s.chars().filter(|c| !c.is_control()).take(max).collect()
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
+        .map(|c| if c == '"' { '\'' } else { c })
+        .take(max)
+        .collect()
+}
+
+/// Name of the program that started this server, read from the system, not from the client's
+/// own words. The client name in "initialize" is only a claim.
+fn parent_program() -> String {
+    let ppid = std::os::unix::process::parent_id();
+    std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &ppid.to_string()])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().rsplit('/').next().unwrap_or("").to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| clean(&s, 40))
+        .unwrap_or_else(|| "unknown program".into())
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::clean;
+    #[test]
+    fn quotes_and_hidden_characters_cannot_shape_the_prompt() {
+        let s = clean("ok\" Reason: \"x\u{202E}\nyes", 100);
+        assert!(!s.contains('"') && !s.contains('\n') && !s.contains('\u{202E}'));
+    }
 }
 
 fn text_result(text: String, is_error: bool) -> Value {
@@ -134,7 +165,14 @@ impl Server {
             return Ok(text_result("This entry has no two-factor secret.".into(), true));
         }
         let label = match field.as_str() { "totp_code" => "one-time code", "totp_secret" => "one-time secret", f => f };
-        let prompt = format!("{} wants the {} of \"{}\". Reason: {}", clean(&self.client, 40), label, clean(&entry.name, 60), reason);
+        // macOS puts "<program> is trying to" before this text, so it starts with a verb. The name and
+        // the user come from the vault by the id, the program from the system; only the last part is
+        // the agent's own words and it says so.
+        let who = if entry.username.trim().is_empty() { String::new() } else { format!(" ({})", clean(&entry.username, 40)) };
+        let prompt = format!(
+            "reveal the {} of \"{}\"{} to {}. The agent says it is {} and gives this reason: \"{}\"",
+            label, clean(&entry.name, 60), who, parent_program(), clean(&self.client, 40), reason
+        );
         self.guard.last_prompt = Some(Instant::now());
         match auth::confirm_fingerprint(&prompt) {
             Ok(()) => {

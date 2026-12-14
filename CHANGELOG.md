@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+### Fixed
+- The fingerprint prompt of the MCP server read badly ("keybook is trying to Claude Code wants..."). It now starts with a verb and shows the secret kind, the entry name and its username, the program that really started the server (read from the system), and the agent's own reason in quotes.
+
+### Security
+- The prompt cannot be faked by the agent: the entry name and user come from the vault by the id the agent sent, never from the agent. Quotes, control characters and hidden direction marks are removed from everything the agent supplies, so it cannot close the quotation marks and fake the shape of the prompt. The client name it announces is labelled as its own claim.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added
