@@ -68,6 +68,11 @@ impl Vault {
         g.clone().ok_or_else(|| anyhow!("vault identity not found in the identity store"))
     }
 
+    /// A vault was created here (its config exists). Does not read the key, so it never shows a Keychain dialog.
+    pub fn has_config(&self) -> bool {
+        self.config_path().is_file()
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.config_path().is_file() && self.identity().is_ok()
     }

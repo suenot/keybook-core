@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-14
+
+### Added
+- `Vault::has_config()`: tells whether a vault exists without reading its key, so a program can show a lock screen before the Keychain is touched.
+
 ## [0.5.2] - 2026-12-14
 
 ### Fixed
