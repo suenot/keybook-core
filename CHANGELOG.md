@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-14
+
+### Fixed
+- The vault key is read from the Keychain once per `Vault`, not on every call. A program that keeps working (the app) no longer reads the Keychain item again and again, and macOS no longer shows the Keychain password dialog repeatedly.
+
 ## [0.5.1] - 2026-12-14
 
 ### Fixed

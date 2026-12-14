@@ -10,6 +10,9 @@ pub struct Vault {
     dir: PathBuf,
     fnox_bin: PathBuf,
     store: IdentityStore,
+    /// The private key, read from the identity store once per process. Reading the Keychain item
+    /// can bring up a system dialog, so a long-running program must not read it on every call.
+    cached: std::sync::Mutex<Option<String>>,
 }
 
 pub fn default_dir() -> PathBuf {
@@ -42,7 +45,7 @@ pub fn find_fnox() -> PathBuf {
 
 impl Vault {
     pub fn open(dir: PathBuf, fnox_bin: PathBuf, store: IdentityStore) -> Self {
-        Vault { dir, fnox_bin, store }
+        Vault { dir, fnox_bin, store, cached: std::sync::Mutex::new(None) }
     }
 
     pub fn open_default() -> Self {
@@ -57,8 +60,16 @@ impl Vault {
         self.dir.join("fnox.toml")
     }
 
+    fn identity(&self) -> Result<String> {
+        let mut g = self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))?;
+        if g.is_none() {
+            *g = self.store.load()?;
+        }
+        g.clone().ok_or_else(|| anyhow!("vault identity not found in the identity store"))
+    }
+
     pub fn is_initialized(&self) -> bool {
-        self.config_path().is_file() && matches!(self.store.load(), Ok(Some(_)))
+        self.config_path().is_file() && self.identity().is_ok()
     }
 
     /// Create the vault: fresh age identity into the identity store, public recipient into fnox.toml.
@@ -89,11 +100,11 @@ impl Vault {
 
     /// The vault private key. Whoever holds it can decrypt every entry.
     pub fn recovery_key(&self) -> Result<String> {
-        self.store.load()?.ok_or_else(|| anyhow!("vault identity not found in the identity store"))
+        self.identity()
     }
 
     fn fnox(&self) -> Result<Command> {
-        let identity = self.store.load()?.ok_or_else(|| anyhow!("vault identity not found in the identity store"))?;
+        let identity = self.identity()?;
         let mut c = Command::new(&self.fnox_bin);
         c.env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin")
