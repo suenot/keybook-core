@@ -24,6 +24,7 @@ keybook init                      # create vault + identity
 keybook import export.csv          # any supported file, prints counters only
 keybook list                      # id, kind, folder, name (no secrets)
 keybook rm <id>
+keybook scrub-urls [--dry-run]    # move tokens in urls into the notes; prints ids, names, counters
 keybook status
 keybook recovery-key
 ```
@@ -47,7 +48,8 @@ Import reads Chrome/Edge/Brave/Firefox/Safari/Yandex CSV, 1Password, Bitwarden (
 claude mcp add --scope user keybook -- ~/.local/bin/keybook mcp
 ```
 
-- `find_entries`: names, folders, sites, usernames and which secrets exist. No secret values, no fingerprint.
+- `find_entries`: names, folders, sites, usernames and which secrets exist. No secret values, no fingerprint. Returns every match; `limit` and `offset` page through them. The url is sent without its private parts: user info, query, fragment, `;` parameters and token-like path segments (a password reset link, a session id, a secret panel path) are cut, and the query matches only what is shown.
+- `keybook scrub-urls` moves those private parts out of the vault's open fields for good: the url keeps the clean part and the full url goes into the entry's notes (`Full URL: ...`), which need the fingerprint. `--dry-run` lists what would change. Running it twice changes nothing.
 - `get_secret` (password, totp_code, totp_secret, notes): the user confirms with **Touch ID** on the Mac every time, the agent's stated reason is shown in the prompt. Biometrics only, no password fallback. No fingerprint, no value.
 - Three refused requests in a row pause secret access for five minutes; prompts are at least two seconds apart.
 - `keybook audit` shows the access log (`audit.log` in the vault folder: time in µs, client, entry id, field, result, reason; never a value).

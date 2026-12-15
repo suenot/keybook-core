@@ -34,6 +34,13 @@ enum Cmd {
     Audit,
     /// Delete one entry by id.
     Rm { id: String },
+    /// Move tokens and other private parts of urls into the notes, which need a fingerprint.
+    /// Prints entry ids, names and counters only, never a url.
+    ScrubUrls {
+        /// Only show which entries would change; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -92,6 +99,25 @@ fn main() -> Result<()> {
         }
         Cmd::RecoveryKey => println!("{}", vault.recovery_key()?),
         Cmd::Rm { id } => vault.delete(&id)?,
+        Cmd::ScrubUrls { dry_run } => {
+            let all = vault.list()?;
+            let total = all.len();
+            let now = keybook_core::model::now_us();
+            let changed: Vec<_> = all
+                .into_iter()
+                .filter_map(|mut e| keybook_core::privacy::scrub(&mut e).then(|| { e.updated_us = now; e }))
+                .collect();
+            for e in &changed {
+                println!("{}\t{}", e.id, e.name);
+            }
+            println!("entries: {total}\nwith_private_url_parts: {}", changed.len());
+            if dry_run {
+                println!("dry run: nothing written");
+            } else if !changed.is_empty() {
+                vault.put_many(&changed)?;
+                println!("moved_into_notes: {}", changed.len());
+            }
+        }
     }
     Ok(())
 }

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Changed
+- MCP `find_entries` returns every matching entry. It used to stop at 50 by default and 200 at most, so an agent never saw most of a real vault. `limit` is now optional and has no cap; `offset` pages through the matches. The reply is compact JSON, a third smaller.
+
+### Security
+- MCP `find_entries` sends each url without its private parts: user info, query and fragment, `;` parameters and path segments that look like tokens (password reset links, router session ids, secret panel paths). The query matches only what is shown, so an agent cannot guess a hidden token through it.
+
+### Added
+- `keybook scrub-urls [--dry-run]`: moves those private url parts into the entry's notes, which need the fingerprint, and keeps the clean url in the open field. Prints entry ids, names and counters, never a url. Safe to run again.
+
 ## [0.5.3] - 2026-12-14
 
 ### Added

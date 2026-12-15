@@ -61,6 +61,25 @@ mod prompt_tests {
     }
 }
 
+/// Paging of find_entries: (offset, limit). No limit means every match; there is no cap.
+fn window(args: &Value) -> (usize, usize) {
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).map_or(usize::MAX, |n| n.max(1) as usize);
+    (offset, limit)
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::window;
+    use serde_json::json;
+    #[test]
+    fn no_limit_means_all_and_no_cap() {
+        assert_eq!(window(&json!({})), (0, usize::MAX));
+        assert_eq!(window(&json!({ "limit": 5000 })), (0, 5000));
+        assert_eq!(window(&json!({ "limit": 0, "offset": 200 })), (200, 1));
+    }
+}
+
 fn text_result(text: String, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
@@ -69,12 +88,13 @@ fn tools() -> Value {
     json!([
         {
             "name": "find_entries",
-            "description": "List vault entries (name, folder, kind, site, username, which secrets exist). Never returns secret values and needs no fingerprint.",
+            "description": "List vault entries (name, folder, kind, site, username, which secrets exist). Returns every match unless limit is set. Never returns secret values and needs no fingerprint.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string", "description": "Match on name, site, username or folder" },
                 "folder": { "type": "string" },
                 "kind": { "type": "string", "enum": ["login", "note"] },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                "limit": { "type": "integer", "minimum": 1, "description": "Return at most this many entries; omit to get every match" },
+                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many matches first (paging)" }
             } }
         },
         {
@@ -106,14 +126,22 @@ impl Server {
         let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
         let folder = args.get("folder").and_then(Value::as_str).map(str::to_lowercase);
         let kind = args.get("kind").and_then(Value::as_str);
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
+        let (offset, limit) = window(args);
         let rows: Vec<Value> = self
             .vault
             .list()?
             .into_iter()
             .filter(|e| match kind { Some("login") => e.kind == Kind::Login, Some("note") => e.kind == Kind::Note, _ => true })
             .filter(|e| folder.as_ref().is_none_or(|f| e.folder.to_lowercase() == *f))
+            .map(|mut e| {
+                // The url leaves the server without its private parts, and queries match only what is shown.
+                if let Some(u) = crate::privacy::public_url(&e.url) {
+                    e.url = u;
+                }
+                e
+            })
             .filter(|e| q.is_empty() || format!("{} {} {} {}", e.name, e.url, e.username, e.folder).to_lowercase().contains(&q))
+            .skip(offset)
             .take(limit)
             .map(|e| json!({
                 "id": e.id, "name": e.name, "folder": e.folder,
@@ -123,7 +151,7 @@ impl Server {
             }))
             .collect();
         self.audit("find_entries", "", "", "listed", "");
-        Ok(text_result(serde_json::to_string_pretty(&rows)?, false))
+        Ok(text_result(serde_json::to_string(&rows)?, false))
     }
 
     fn reveal(&mut self, args: &Value) -> Result<Value> {
