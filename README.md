@@ -38,8 +38,10 @@ Env: `KEYBOOK_HOME` (vault dir, default `~/Library/Application Support/KeyBook`)
 
 An RSA key pair is made by AWS-LC, seeded from the same OS source. stdout gets the private key (PKCS#8 PEM, `BEGIN PRIVATE KEY`), then the public key; the strength is the security strength of the key size (NIST SP 800-56B): 112 bits for 2048, 152 for 4096, 200 for 8192. OpenSSL and `ssh-keygen -y` read the private key as it is.
 
+A wallet recovery phrase (`seed`) is a BIP39 phrase of 12 or 24 words from the BIP39 English list, checksum included: 128 or 256 bits from the same OS source. stdout gets the phrase, then the first address of each chosen coin, one `TICKER address` line each, derived the way wallet apps do and with no extra passphrase: BTC `m/84'/0'/0'/0/0` (bc1q), ETH `m/44'/60'/0'/0/0` (the same address on BNB Chain, Polygon, Arbitrum, Base and other EVM networks), SOL `m/44'/501'/0'/0'` (Phantom, Solflare), TRX `m/44'/195'/0'/0/0`, LTC `m/84'/2'/0'/0/0` (ltc1q), DOGE `m/44'/3'/0'/0/0`. Any BIP39 wallet restores the same addresses from the phrase. The derivation is checked against the BIP39 test vectors and an independent library.
+
 ```sh
-keybook generate                                        # 20 characters: A-Z, a-z, 0-9, symbols, each set at least once
+keybook generate                                        # 18 characters: A-Z, a-z, 0-9 and the basic symbols !@#$%^&*, each set at least once
 keybook generate random --length 32 --no-symbols --avoid-ambiguous
 keybook generate random --symbol-preset basic          # ready sets: all, standard, basic, url-safe
 keybook generate random --symbol-set '!#%+'
@@ -48,9 +50,11 @@ keybook generate pin --length 8
 keybook generate key --bytes 32 --encoding base64url    # hex (default), base64url, base32
 keybook generate rsa --size 4096                        # 2048, 4096 (default), 8192; public key as PEM
 keybook generate rsa --size 2048 --public openssh       # public key as one ssh-rsa line
+keybook generate seed                                   # 24-word wallet recovery phrase with its BTC and ETH addresses
+keybook generate seed --words 12 --chains btc,eth,sol,trx,ltc,doge
 ```
 
-Limits: 4 to 128 characters, 3 to 16 words, 4 to 16 digits, 16 to 128 bytes, RSA 2048, 4096 or 8192 bits (an 8192-bit key takes 2 to 15 seconds). The same generator answers the MCP tool `generate_password` and the Generate button of the app.
+Limits: 4 to 128 characters, 3 to 64 words, 4 to 16 digits, 16 to 128 bytes, RSA 2048, 4096 or 8192 bits (an 8192-bit key takes 2 to 15 seconds). The same generator answers the MCP tool `generate_password` and the Generate button of the app.
 
 ## Import and export
 
@@ -73,7 +77,7 @@ claude mcp add --scope user keybook -- ~/.local/bin/keybook mcp
 - `keybook scrub-urls` moves those private parts out of the vault's open fields for good: the url keeps the clean part and the full url goes into the entry's notes (`Full URL: ...`), which need the fingerprint. `--dry-run` lists what would change. Running it twice changes nothing.
 - `get_secret` (password, totp_code, totp_secret, notes): the user confirms with **Touch ID** on the Mac every time, the agent's stated reason is shown in the prompt. Biometrics only, no password fallback. No fingerprint, no value.
 - Key in a password-locked file: the first `find_entries` or `get_secret` of a session opens a system password dialog (`osascript` on macOS, `zenity` on Linux). Cancel, five minutes without an answer or three wrong passwords refuse the call; the audit log records an `unlock` event, never the password.
-- `generate_password`: a new password, passphrase, PIN, key or RSA key pair with its strength in bits (arguments as in `keybook generate`). It reads nothing from the vault, so no fingerprint; the audit log records the call, never the value.
+- `generate_password`: a new password, passphrase, PIN, key, RSA key pair or wallet recovery phrase with its strength in bits (arguments as in `keybook generate`). It reads nothing from the vault, so no fingerprint; the audit log records the call, never the value.
 - Three refused requests in a row pause secret access for five minutes; prompts are at least two seconds apart.
 - `keybook audit` shows the access log (`audit.log` in the vault folder: time in µs, client, entry id, field, result, reason; never a value).
 

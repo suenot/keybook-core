@@ -3,6 +3,7 @@
 //! come from the generator without a fingerprint: they are not vault data.
 use crate::auth::{self, AuthError};
 use crate::generate::{self, Recipe};
+use crate::seed;
 use crate::model::{now_us, Entry, Kind};
 use crate::totp;
 use crate::vault::Vault;
@@ -76,6 +77,7 @@ fn recipe_from(args: &Value) -> std::result::Result<Recipe, String> {
 mod generate_tests {
     use super::recipe_from;
     use crate::generate::{Encoding, PublicFormat, Recipe, DEFAULT_LENGTH};
+    use crate::seed::Chain;
     use serde_json::json;
     #[test]
     fn empty_args_give_the_default_password() {
@@ -84,6 +86,8 @@ mod generate_tests {
         assert_eq!(recipe_from(&json!({ "algorithm": "key", "encoding": "base64url" })).unwrap(), Recipe::Key { bytes: 32, encoding: Encoding::Base64url });
         assert!(recipe_from(&json!({ "algorithm": "dice" })).is_err());
         assert_eq!(recipe_from(&json!({ "algorithm": "rsa", "size": 8192, "public_format": "openssh" })).unwrap(), Recipe::Rsa { size: 8192, public_format: PublicFormat::Openssh });
+        assert_eq!(recipe_from(&json!({ "algorithm": "seed", "chains": ["sol", "trx"] })).unwrap(), Recipe::Seed { words: 24, chains: vec![Chain::Sol, Chain::Trx] });
+        assert!(recipe_from(&json!({ "algorithm": "seed", "chains": ["xyz"] })).is_err());
     }
 }
 
@@ -125,9 +129,9 @@ fn tools() -> Value {
         },
         {
             "name": "generate_password",
-            "description": "Make a new random password, passphrase, PIN, key or RSA key pair with the OS secure random generator. Touches no vault entry, needs no fingerprint and stores nothing. Returns JSON {value, bits}; bits is the entropy. For rsa, value is the private key (PKCS#8 PEM), public_key is the public key, and bits is the security strength (2048: 112, 4096: 152, 8192: 200); an 8192-bit key takes several seconds. Every field is optional: with no arguments you get a ${len}-character password with upper and lower case letters, digits and symbols.".replace("${len}", &generate::DEFAULT_LENGTH.to_string()),
+            "description": "Make a new random password, passphrase, PIN, key, RSA key pair or crypto wallet recovery phrase with the OS secure random generator. Touches no vault entry, needs no fingerprint and stores nothing. Returns JSON {value, bits}; bits is the entropy. For rsa, value is the private key (PKCS#8 PEM), public_key is the public key, and bits is the security strength (2048: 112, 4096: 152, 8192: 200); an 8192-bit key takes several seconds. For seed, value is a BIP39 recovery phrase (12 or 24 English words, 128 or 256 bits) and public_key lists the first address of that phrase on each chain in chains, one 'TICKER address' line each, at the paths wallet apps use by default (${paths}); no BIP39 passphrase. Every field is optional: with no arguments you get a ${len}-character password with upper and lower case letters, digits and symbols.".replace("${len}", &generate::DEFAULT_LENGTH.to_string()).replace("${paths}", &seed::CHAINS.iter().map(|c| format!("{} {}", c.ticker, c.path)).collect::<Vec<_>>().join(", ")),
             "inputSchema": { "type": "object", "properties": {
-                "algorithm": { "type": "string", "enum": ["random", "passphrase", "pin", "key", "rsa"], "default": "random" },
+                "algorithm": { "type": "string", "enum": ["random", "passphrase", "pin", "key", "rsa", "seed"], "default": "random" },
                 "length": { "type": "integer", "minimum": generate::RANDOM_LENGTH.start(), "maximum": generate::RANDOM_LENGTH.end(), "description": format!("random: characters ({}-{}, default {}); pin: digits ({}-{}, default {})", generate::RANDOM_LENGTH.start(), generate::RANDOM_LENGTH.end(), generate::DEFAULT_LENGTH, generate::PIN_LENGTH.start(), generate::PIN_LENGTH.end(), generate::DEFAULT_PIN) },
                 "upper": { "type": "boolean", "default": true, "description": "random: A-Z" },
                 "lower": { "type": "boolean", "default": true, "description": "random: a-z" },
@@ -135,14 +139,15 @@ fn tools() -> Value {
                 "symbols": { "type": "boolean", "default": true, "description": "random: symbols from symbol_set" },
                 "symbol_set": { "type": "string", "default": generate::DEFAULT_SYMBOLS, "description": format!("random: symbols to draw from; ready sets: {}", generate::SYMBOL_PRESETS.iter().map(|p| format!("{} {}", p.id, p.symbols)).collect::<Vec<_>>().join(", ")) },
                 "avoid_ambiguous": { "type": "boolean", "default": false, "description": format!("random: leave out {}", generate::AMBIGUOUS) },
-                "words": { "type": "integer", "minimum": generate::PASSPHRASE_WORDS.start(), "maximum": generate::PASSPHRASE_WORDS.end(), "default": generate::DEFAULT_WORDS, "description": "passphrase: words from the EFF large wordlist" },
+                "words": { "type": "integer", "minimum": generate::PASSPHRASE_WORDS.start(), "maximum": generate::PASSPHRASE_WORDS.end(), "default": generate::DEFAULT_WORDS, "description": format!("passphrase: words from the EFF large wordlist ({}-{}, default {}); seed: {} (default {})", generate::PASSPHRASE_WORDS.start(), generate::PASSPHRASE_WORDS.end(), generate::DEFAULT_WORDS, seed::SEED_WORDS.map(|w| w.to_string()).join(" or "), seed::DEFAULT_SEED_WORDS) },
                 "separator": { "type": "string", "maxLength": generate::SEPARATOR_MAX, "default": generate::DEFAULT_SEPARATOR, "description": "passphrase: between words" },
                 "capitalize": { "type": "boolean", "default": true, "description": "passphrase: capital first letter of each word" },
                 "digit": { "type": "boolean", "default": true, "description": "passphrase: add one digit to one word" },
                 "bytes": { "type": "integer", "minimum": generate::KEY_BYTES.start(), "maximum": generate::KEY_BYTES.end(), "default": generate::DEFAULT_KEY_BYTES, "description": "key: random bytes" },
                 "encoding": { "type": "string", "enum": ["hex", "base64url", "base32"], "default": "hex", "description": "key: text encoding" },
                 "size": { "type": "integer", "enum": generate::RSA_SIZES, "default": generate::DEFAULT_RSA_SIZE, "description": "rsa: key size in bits" },
-                "public_format": { "type": "string", "enum": ["pem", "openssh"], "default": "pem", "description": "rsa: public_key as PEM (BEGIN PUBLIC KEY) or one OpenSSH line (ssh-rsa ...)" }
+                "public_format": { "type": "string", "enum": ["pem", "openssh"], "default": "pem", "description": "rsa: public_key as PEM (BEGIN PUBLIC KEY) or one OpenSSH line (ssh-rsa ...)" },
+                "chains": { "type": "array", "items": { "type": "string", "enum": seed::CHAINS.iter().map(|c| c.id).collect::<Vec<_>>() }, "default": seed::DEFAULT_CHAINS, "description": "seed: chains to list the first address on; [] gives the phrase alone. eth is also the address on BNB Chain, Polygon, Arbitrum, Base and other EVM networks" }
             } }
         },
         {

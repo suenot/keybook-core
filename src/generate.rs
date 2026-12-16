@@ -1,4 +1,5 @@
-//! Password generator: random characters, passphrases, PINs, keys and RSA key pairs.
+//! Password generator: random characters, passphrases, PINs, keys, RSA key pairs and BIP39 recovery
+//! phrases for crypto wallets (with their addresses, see seed.rs).
 //!
 //! Every random choice comes from the OS secure random generator (getrandom) and is drawn without
 //! modulo bias. Strength is reported as entropy in bits, computed for exactly the space the recipe
@@ -14,18 +15,19 @@ use anyhow::{anyhow, bail, Result};
 use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der, PublicKeyX509Der};
 use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
 use aws_lc_rs::signature::KeyPair as _;
+use crate::seed::{self, Chain, ChainInfo};
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
 pub const RANDOM_LENGTH: RangeInclusive<usize> = 4..=128;
-pub const PASSPHRASE_WORDS: RangeInclusive<usize> = 3..=16;
+pub const PASSPHRASE_WORDS: RangeInclusive<usize> = 3..=64;
 pub const PIN_LENGTH: RangeInclusive<usize> = 4..=16;
 pub const KEY_BYTES: RangeInclusive<usize> = 16..=128;
 /// The longest separator a passphrase takes, in characters.
 pub const SEPARATOR_MAX: usize = 8;
 
-pub const DEFAULT_LENGTH: usize = 20;
+pub const DEFAULT_LENGTH: usize = 18;
 pub const DEFAULT_WORDS: usize = 5;
 pub const DEFAULT_SEPARATOR: &str = "-";
 pub const DEFAULT_PIN: usize = 6;
@@ -33,7 +35,10 @@ pub const DEFAULT_KEY_BYTES: usize = 32;
 /// RSA modulus sizes in bits.
 pub const RSA_SIZES: [usize; 3] = [2048, 4096, 8192];
 pub const DEFAULT_RSA_SIZE: usize = 4096;
-pub const DEFAULT_SYMBOLS: &str = "!@#$%^&*()-_=+[]{};:,.<>?/~";
+/// The symbols above the digit keys: most sites with a symbol rule accept them, so they are the default.
+pub const DEFAULT_SYMBOLS: &str = BASIC_SYMBOLS;
+const BASIC_SYMBOLS: &str = "!@#$%^&*";
+const STANDARD_SYMBOLS: &str = "!@#$%^&*()-_=+[]{};:,.<>?/~";
 
 /// A ready symbol set, for sites that accept only some special characters.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -45,11 +50,11 @@ pub struct SymbolPreset {
     pub note: &'static str,
 }
 
-/// From the widest set to the narrowest; `standard` is the default set.
+/// From the widest set to the narrowest; `basic` is the default set.
 pub const SYMBOL_PRESETS: &[SymbolPreset] = &[
     SymbolPreset { id: "all", name: "All", symbols: "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", note: "Every special character on the keyboard, for sites without limits." },
-    SymbolPreset { id: "standard", name: "Standard", symbols: DEFAULT_SYMBOLS, note: "No quotes, backslash, backtick or pipe, which often break forms and configs." },
-    SymbolPreset { id: "basic", name: "Basic", symbols: "!@#$%^&*", note: "The symbols above the digit keys. Sites with a short list accept these." },
+    SymbolPreset { id: "standard", name: "Standard", symbols: STANDARD_SYMBOLS, note: "No quotes, backslash, backtick or pipe, which often break forms and configs." },
+    SymbolPreset { id: "basic", name: "Basic", symbols: BASIC_SYMBOLS, note: "The symbols above the digit keys. Sites with a short list accept these." },
     SymbolPreset { id: "url-safe", name: "URL-safe", symbols: "-_.~", note: "Nothing to escape in URLs, connection strings and .env files." },
 ];
 
@@ -167,8 +172,24 @@ pub enum Recipe {
         #[serde(default)]
         public_format: PublicFormat,
     },
+    /// A BIP39 recovery phrase for a crypto wallet: the phrase is the value, the first address on
+    /// each chain goes to `Generated::public_key`.
+    Seed {
+        /// 12 or 24 (seed::SEED_WORDS).
+        #[serde(default = "d_seed_words")]
+        words: usize,
+        /// Chains to list an address for; none means the phrase alone.
+        #[serde(default = "d_chains")]
+        chains: Vec<Chain>,
+    },
 }
 
+fn d_seed_words() -> usize {
+    seed::DEFAULT_SEED_WORDS
+}
+fn d_chains() -> Vec<Chain> {
+    seed::DEFAULT_CHAINS.to_vec()
+}
 fn yes() -> bool {
     true
 }
@@ -197,7 +218,7 @@ fn d_rsa_size() -> usize {
 impl Recipe {
     /// The default recipe of every algorithm, in the order the app shows them.
     pub fn defaults() -> Vec<Recipe> {
-        ["random", "passphrase", "pin", "key", "rsa"]
+        ["random", "passphrase", "pin", "key", "rsa", "seed"]
             .iter()
             .map(|a| serde_json::from_value(serde_json::json!({ "algorithm": a })).expect("default recipe"))
             .collect()
@@ -215,7 +236,8 @@ pub struct Generated {
     pub value: String,
     /// Entropy of the recipe in bits, rounded to one decimal; for RSA the security strength.
     pub bits: f64,
-    /// RSA only: the public key in the format the recipe asked for. Not secret.
+    /// RSA: the public key in the format the recipe asked for. Seed: one "TICKER address" line per
+    /// chain. Not secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
 }
@@ -229,6 +251,8 @@ pub struct Spec {
     pub pin_length: [usize; 2],
     pub key_bytes: [usize; 2],
     pub rsa_sizes: [usize; 3],
+    pub seed_words: [usize; 2],
+    pub chains: &'static [ChainInfo],
     pub symbol_presets: &'static [SymbolPreset],
     pub separator_max: usize,
     pub ambiguous: &'static str,
@@ -243,6 +267,8 @@ pub fn spec() -> Spec {
         pin_length: r(PIN_LENGTH),
         key_bytes: r(KEY_BYTES),
         rsa_sizes: RSA_SIZES,
+        seed_words: seed::SEED_WORDS,
+        chains: seed::CHAINS,
         symbol_presets: SYMBOL_PRESETS,
         separator_max: SEPARATOR_MAX,
         ambiguous: AMBIGUOUS,
@@ -284,6 +310,11 @@ pub fn generate(recipe: &Recipe) -> Result<Generated> {
             (v, *bytes as f64 * 8.0)
         }
         Recipe::Rsa { size, public_format } => return rsa_pair(*size, *public_format),
+        Recipe::Seed { words, chains } => {
+            let phrase = seed::new_phrase(*words)?;
+            let lines = seed::address_lines(&seed::addresses(&phrase, chains)?);
+            return Ok(Generated { value: phrase.to_string(), bits: seed::entropy_bits(*words), public_key: (!lines.is_empty()).then_some(lines) });
+        }
     };
     Ok(Generated { value, bits: (bits * 10.0).round() / 10.0, public_key: None })
 }
@@ -585,7 +616,7 @@ mod tests {
         assert_eq!(r, Recipe::Pin { length: DEFAULT_PIN });
         let r: Recipe = serde_json::from_str(r#"{"algorithm":"key","encoding":"base32","words":3}"#).unwrap();
         assert_eq!(r, Recipe::Key { bytes: DEFAULT_KEY_BYTES, encoding: Encoding::Base32 });
-        assert_eq!(Recipe::defaults().len(), 5);
+        assert_eq!(Recipe::defaults().len(), 6);
         assert!(matches!(Recipe::default(), Recipe::Random { length: DEFAULT_LENGTH, .. }));
         let s = serde_json::to_value(spec()).unwrap();
         assert_eq!(s["random_length"], serde_json::json!([4, 128]));
@@ -605,7 +636,7 @@ mod tests {
     fn symbol_presets_are_usable_and_distinct() {
         let ascii: String = (33u8..127).map(char::from).filter(|c| c.is_ascii_punctuation()).collect();
         assert_eq!(symbol_preset("all").unwrap().symbols, ascii);
-        assert_eq!(symbol_preset("standard").unwrap().symbols, DEFAULT_SYMBOLS);
+        assert_eq!(symbol_preset("basic").unwrap().symbols, DEFAULT_SYMBOLS);
         assert!(symbol_preset("nope").is_none());
         let mut seen = std::collections::HashSet::new();
         for p in SYMBOL_PRESETS {
@@ -660,5 +691,27 @@ mod tests {
         let r: Recipe = serde_json::from_value(serde_json::json!({ "algorithm": "rsa" })).unwrap();
         assert_eq!(r, Recipe::Rsa { size: DEFAULT_RSA_SIZE, public_format: PublicFormat::Pem });
         assert!(serde_json::to_value(generate(&Recipe::Pin { length: 6 }).unwrap()).unwrap().get("public_key").is_none());
+    }
+
+    #[test]
+    fn seed_recipe_gives_the_phrase_and_one_address_line_per_chain() {
+        let r: Recipe = serde_json::from_value(serde_json::json!({ "algorithm": "seed", "words": 12, "chains": ["eth", "btc"] })).unwrap();
+        let g = generate(&r).unwrap();
+        assert_eq!(g.value.split(' ').count(), 12);
+        assert_eq!(g.bits, 128.0);
+        let lines: Vec<&str> = g.public_key.as_deref().unwrap().lines().collect();
+        assert!(lines[0].starts_with("BTC bc1q") && lines[1].starts_with("ETH 0x"), "{lines:?}");
+        let d = generate(&serde_json::from_value(serde_json::json!({ "algorithm": "seed" })).unwrap()).unwrap();
+        assert_eq!((d.value.split(' ').count(), d.bits), (24, 256.0));
+        let bare = generate(&Recipe::Seed { words: 24, chains: vec![] }).unwrap();
+        assert!(bare.public_key.is_none());
+        assert!(generate(&Recipe::Seed { words: 15, chains: vec![] }).is_err());
+    }
+
+    #[test]
+    fn passphrases_go_up_to_64_words() {
+        let r = |words| Recipe::Passphrase { words, separator: "-".into(), capitalize: false, digit: false };
+        assert_eq!(generate(&r(64)).unwrap().value.split('-').count(), 64);
+        assert!(generate(&r(65)).is_err());
     }
 }

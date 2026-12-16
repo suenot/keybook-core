@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use keybook_core::generate::{self, Recipe};
 use keybook_core::identity::{store_named, IdentityStore};
 use keybook_core::prompt::{self, Reason};
-use keybook_core::{lastpass, Vault};
+use keybook_core::{lastpass, seed, Vault};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -121,6 +121,15 @@ enum Gen {
         #[arg(long, default_value = "pem")]
         public: generate::PublicFormat,
     },
+    /// Recovery phrase for a crypto wallet (BIP39), then the first address on each chain.
+    Seed {
+        /// 12 or 24 words.
+        #[arg(long, default_value_t = seed::DEFAULT_SEED_WORDS)]
+        words: usize,
+        /// Chains to list an address for, comma-separated: btc, eth, sol, trx, ltc, doge.
+        #[arg(long, value_delimiter = ',', default_values_t = seed::DEFAULT_CHAINS)]
+        chains: Vec<seed::Chain>,
+    },
 }
 
 impl From<Gen> for Recipe {
@@ -139,6 +148,7 @@ impl From<Gen> for Recipe {
             Gen::Pin { length } => Recipe::Pin { length },
             Gen::Key { bytes, encoding } => Recipe::Key { bytes, encoding },
             Gen::Rsa { size, public } => Recipe::Rsa { size, public_format: public },
+            Gen::Seed { words, chains } => Recipe::Seed { words, chains },
         }
     }
 }

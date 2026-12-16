@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod model;
 pub mod privacy;
 pub mod prompt;
+pub mod seed;
 pub mod totp;
 pub mod vault;
 

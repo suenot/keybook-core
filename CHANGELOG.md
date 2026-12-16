@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-16
+
+### Added
+- Wallet recovery phrases: `keybook generate seed`, the `seed` recipe, and `algorithm: "seed"` in the MCP tool `generate_password`. A BIP39 phrase of 12 or 24 words (24 by default) with its checksum, from the OS secure random source, and the first address of each chosen coin: BTC, ETH, SOL, TRX, LTC, DOGE (BTC and ETH by default). The addresses use the standard paths and no extra passphrase, so any wallet app opens the same wallet from the phrase. Checked against the BIP39 test vectors and the bip_utils library. New module `seed` (the paths are in its docs) and dependencies bip39, bip32, k256, sha3, ripemd, bech32, bs58.
+- `spec()` gains `seed_words` and `chains` (id, ticker, name, path, note) for clients.
+
+### Changed
+- The default password is 18 characters with the basic symbols `!@#$%^&*` (was 20 with the standard set): 110 bits, and the basic set passes the rules of almost every site.
+- Passphrases go up to 64 words (was 16).
+
 ## [0.11.0] - 2026-12-16
 
 ### Changed

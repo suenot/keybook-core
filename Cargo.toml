@@ -1,6 +1,6 @@
 [package]
 name = "keybook-core"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 
 description = "KeyBook vault core: encrypted entries on top of fnox (age)"
@@ -18,17 +18,24 @@ path = "src/main.rs"
 age = "0.13.0"
 anyhow = "1.0.105"
 aws-lc-rs = { version = "1.20.0", features = ["ring-io"] }
+bech32 = "0.12"
+bip32 = { version = "0.6", features = ["alloc"] }
+bip39 = "3"
+bs58 = "0.5"
 clap = { version = "4.6.10", features = ["derive"] }
 csv = "1.4.0"
 data-encoding = "2.11.1"
 getrandom = "0.4.4"
 hex = "0.4.3"
 hmac = "0.13.0"
+k256 = "0.14"
+ripemd = "0.2"
 rpassword = "7.5.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
+sha3 = "0.12"
 thiserror = "2.0.21"
 
 # Apple system services: Keychain for the key, LocalAuthentication for Touch ID.
