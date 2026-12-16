@@ -18,6 +18,10 @@ pub struct Vault {
     /// The password of a locked key file, once the user has given it. Kept for the run, so a move
     /// or a password change does not ask again; zeroed when dropped.
     password: std::sync::Mutex<Option<SecretString>>,
+    /// Finds the key again before each use (`open_default`). A long-running program, such as the
+    /// MCP server of an agent session, then follows a key that another process (the app's
+    /// Settings, the CLI) moved while it ran, instead of looking in the old place forever.
+    resolver: Option<Box<dyn Fn() -> IdentityStore + Send + Sync>>,
 }
 
 pub fn default_dir() -> PathBuf {
@@ -50,15 +54,28 @@ pub fn find_fnox() -> PathBuf {
 
 impl Vault {
     pub fn open(dir: PathBuf, fnox_bin: PathBuf, store: IdentityStore) -> Self {
-        Vault { dir, fnox_bin, store: std::sync::Mutex::new(store), cached: std::sync::Mutex::new(None), password: std::sync::Mutex::new(None) }
+        Vault { dir, fnox_bin, store: std::sync::Mutex::new(store), cached: std::sync::Mutex::new(None), password: std::sync::Mutex::new(None), resolver: None }
+    }
+
+    /// A vault whose key store is looked up again by `resolver` before each use.
+    pub fn following(dir: PathBuf, fnox_bin: PathBuf, resolver: Box<dyn Fn() -> IdentityStore + Send + Sync>) -> Self {
+        let store = resolver();
+        Vault { resolver: Some(resolver), ..Self::open(dir, fnox_bin, store) }
     }
 
     pub fn open_default() -> Self {
-        Self::open(default_dir(), find_fnox(), IdentityStore::resolve())
+        Self::following(default_dir(), find_fnox(), Box::new(IdentityStore::resolve))
     }
 
     fn store(&self) -> Result<IdentityStore> {
-        Ok(self.store.lock().map_err(|_| anyhow!("key store lock poisoned"))?.clone())
+        let mut g = self.store.lock().map_err(|_| anyhow!("key store lock poisoned"))?;
+        if let Some(resolve) = &self.resolver {
+            let now = resolve();
+            if *g != now {
+                *g = now;
+            }
+        }
+        Ok(g.clone())
     }
 
     /// Where the vault key is kept. Does not read the key.
@@ -141,9 +158,13 @@ impl Vault {
     fn identity(&self) -> Result<String> {
         let mut g = self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))?;
         if g.is_none() {
-            *g = self.store()?.load(self.password()?.as_ref())?;
+            let store = self.store()?;
+            *g = store.load(self.password()?.as_ref())?;
+            if g.is_none() {
+                bail!("vault identity not found in {}", store.describe());
+            }
         }
-        g.clone().ok_or_else(|| anyhow!("vault identity not found in the identity store"))
+        g.clone().ok_or_else(|| anyhow!("vault identity not found"))
     }
 
     /// A vault was created here (its config exists). Does not read the key, so it never shows a Keychain dialog.
@@ -354,6 +375,27 @@ mod key_move_tests {
         v2.move_key(c.clone(), None).unwrap();
         assert!(!v2.key_store().unwrap().locked);
         assert_eq!(b.load(None).unwrap(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_default_vault_follows_a_key_moved_by_another_process() {
+        let root = tmp("follow");
+        let (old, new) = (IdentityStore::File(root.join("a/identity.txt")), IdentityStore::File(root.join("b/identity.age")));
+        let at = std::sync::Arc::new(std::sync::Mutex::new(old.clone()));
+        let seen = at.clone();
+        let v = Vault::following(root.join("vault"), PathBuf::from("fnox"), Box::new(move || seen.lock().unwrap().clone()));
+        let e = v.recovery_key().unwrap_err().to_string();
+        assert!(e.contains("a/identity.txt"), "the error names where it looked: {e}");
+        // another process puts the key into a locked file while this one runs
+        new.save("AGE-SECRET-KEY-1FOLLOW", Some(&pw("correct horse battery"))).unwrap();
+        *at.lock().unwrap() = new.clone();
+        assert!(v.needs_password().unwrap(), "the moved key is found and is locked");
+        v.unlock_with(pw("correct horse battery")).unwrap();
+        assert_eq!(v.recovery_key().unwrap(), "AGE-SECRET-KEY-1FOLLOW");
+        // a vault opened on a fixed store does not follow
+        let fixed = Vault::open(root.join("vault"), PathBuf::from("fnox"), old.clone());
+        assert!(fixed.recovery_key().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

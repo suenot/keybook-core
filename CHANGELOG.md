@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-16
+
+### Fixed
+- A running MCP server (or app, or any long-lived process) follows the vault key when another process moves it. Before, `Vault::open_default` decided where the key is once at start: an agent session started before the key moved from the Keychain to the locked key file kept looking in the Keychain and failed every call with "vault identity not found in the identity store". Now the store is found again before each use (a file check, no Keychain dialog), and a moved key into a locked file brings up the usual password dialog. `Vault::open` with a fixed store is unchanged.
+- The "not found" error names where it looked ("in the Keychain" or "in the file <path>").
+
+### Added
+- `Vault::following(dir, fnox, resolver)` for a vault whose key store is looked up by a function before each use.
+
 ## [0.12.0] - 2026-12-16
 
 ### Added
