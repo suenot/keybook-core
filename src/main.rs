@@ -68,6 +68,9 @@ enum Gen {
         /// Symbols to draw from.
         #[arg(long, default_value = generate::DEFAULT_SYMBOLS)]
         symbol_set: String,
+        /// A ready symbol set instead of --symbol-set: all, standard, basic (!@#$%^&*) or url-safe (-_.~).
+        #[arg(long, conflicts_with = "symbol_set", value_parser = clap::builder::PossibleValuesParser::new(generate::SYMBOL_PRESETS.iter().map(|p| p.id)))]
+        symbol_preset: Option<String>,
         /// Leave out characters that are easy to misread: 0 O o 1 l I | and quotes.
         #[arg(long)]
         avoid_ambiguous: bool,
@@ -112,13 +115,13 @@ enum Gen {
 impl From<Gen> for Recipe {
     fn from(g: Gen) -> Recipe {
         match g {
-            Gen::Random { length, no_upper, no_lower, no_digits, no_symbols, symbol_set, avoid_ambiguous } => Recipe::Random {
+            Gen::Random { length, no_upper, no_lower, no_digits, no_symbols, symbol_set, symbol_preset, avoid_ambiguous } => Recipe::Random {
                 length,
                 upper: !no_upper,
                 lower: !no_lower,
                 digits: !no_digits,
                 symbols: !no_symbols,
-                symbol_set,
+                symbol_set: symbol_preset.and_then(|id| generate::symbol_preset(&id)).map_or(symbol_set, |p| p.symbols.to_string()),
                 avoid_ambiguous,
             },
             Gen::Passphrase { words, separator, lowercase, no_digit } => Recipe::Passphrase { words, separator, capitalize: !lowercase, digit: !no_digit },

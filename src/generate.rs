@@ -35,6 +35,28 @@ pub const RSA_SIZES: [usize; 3] = [2048, 4096, 8192];
 pub const DEFAULT_RSA_SIZE: usize = 4096;
 pub const DEFAULT_SYMBOLS: &str = "!@#$%^&*()-_=+[]{};:,.<>?/~";
 
+/// A ready symbol set, for sites that accept only some special characters.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SymbolPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub symbols: &'static str,
+    /// When to pick it, in one line.
+    pub note: &'static str,
+}
+
+/// From the widest set to the narrowest; `standard` is the default set.
+pub const SYMBOL_PRESETS: &[SymbolPreset] = &[
+    SymbolPreset { id: "all", name: "All", symbols: "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", note: "Every special character on the keyboard, for sites without limits." },
+    SymbolPreset { id: "standard", name: "Standard", symbols: DEFAULT_SYMBOLS, note: "No quotes, backslash, backtick or pipe, which often break forms and configs." },
+    SymbolPreset { id: "basic", name: "Basic", symbols: "!@#$%^&*", note: "The symbols above the digit keys. Sites with a short list accept these." },
+    SymbolPreset { id: "url-safe", name: "URL-safe", symbols: "-_.~", note: "Nothing to escape in URLs, connection strings and .env files." },
+];
+
+pub fn symbol_preset(id: &str) -> Option<&'static SymbolPreset> {
+    SYMBOL_PRESETS.iter().find(|p| p.id == id)
+}
+
 /// Characters that are easy to misread: zero and capital o, one, small L and capital i, quotes.
 pub const AMBIGUOUS: &str = "0Oo1lI|`'\"";
 
@@ -207,6 +229,7 @@ pub struct Spec {
     pub pin_length: [usize; 2],
     pub key_bytes: [usize; 2],
     pub rsa_sizes: [usize; 3],
+    pub symbol_presets: &'static [SymbolPreset],
     pub separator_max: usize,
     pub ambiguous: &'static str,
 }
@@ -220,6 +243,7 @@ pub fn spec() -> Spec {
         pin_length: r(PIN_LENGTH),
         key_bytes: r(KEY_BYTES),
         rsa_sizes: RSA_SIZES,
+        symbol_presets: SYMBOL_PRESETS,
         separator_max: SEPARATOR_MAX,
         ambiguous: AMBIGUOUS,
     }
@@ -575,6 +599,23 @@ mod tests {
             .expect("pem frame");
         assert!(body.lines().all(|l| l.len() <= 64), "lines of at most 64 characters");
         data_encoding::BASE64.decode(body.replace('\n', "").as_bytes()).expect("base64")
+    }
+
+    #[test]
+    fn symbol_presets_are_usable_and_distinct() {
+        let ascii: String = (33u8..127).map(char::from).filter(|c| c.is_ascii_punctuation()).collect();
+        assert_eq!(symbol_preset("all").unwrap().symbols, ascii);
+        assert_eq!(symbol_preset("standard").unwrap().symbols, DEFAULT_SYMBOLS);
+        assert!(symbol_preset("nope").is_none());
+        let mut seen = std::collections::HashSet::new();
+        for p in SYMBOL_PRESETS {
+            assert!(seen.insert(p.symbols), "{} repeats another set", p.id);
+            let sets = char_sets(false, false, false, Some(p.symbols), false).unwrap();
+            assert_eq!(sets[0].len(), p.symbols.chars().count(), "{}: only symbols, no repeats", p.id);
+            let r = Recipe::Random { length: 24, upper: true, lower: true, digits: true, symbols: true, symbol_set: p.symbols.into(), avoid_ambiguous: true };
+            let g = generate(&r).unwrap();
+            assert!(g.value.chars().all(|c| c.is_ascii_alphanumeric() || p.symbols.contains(c)), "{}: {}", p.id, g.value);
+        }
     }
 
     #[test]

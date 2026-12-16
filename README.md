@@ -41,6 +41,7 @@ An RSA key pair is made by AWS-LC, seeded from the same OS source. stdout gets t
 ```sh
 keybook generate                                        # 20 characters: A-Z, a-z, 0-9, symbols, each set at least once
 keybook generate random --length 32 --no-symbols --avoid-ambiguous
+keybook generate random --symbol-preset basic          # ready sets: all, standard, basic, url-safe
 keybook generate random --symbol-set '!#%+'
 keybook generate passphrase --words 6 --separator ' '   # EFF large list, 7,776 words; --lowercase, --no-digit
 keybook generate pin --length 8

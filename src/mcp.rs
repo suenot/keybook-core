@@ -133,7 +133,7 @@ fn tools() -> Value {
                 "lower": { "type": "boolean", "default": true, "description": "random: a-z" },
                 "digits": { "type": "boolean", "default": true, "description": "random: 0-9" },
                 "symbols": { "type": "boolean", "default": true, "description": "random: symbols from symbol_set" },
-                "symbol_set": { "type": "string", "default": generate::DEFAULT_SYMBOLS, "description": "random: symbols to draw from" },
+                "symbol_set": { "type": "string", "default": generate::DEFAULT_SYMBOLS, "description": format!("random: symbols to draw from; ready sets: {}", generate::SYMBOL_PRESETS.iter().map(|p| format!("{} {}", p.id, p.symbols)).collect::<Vec<_>>().join(", ")) },
                 "avoid_ambiguous": { "type": "boolean", "default": false, "description": format!("random: leave out {}", generate::AMBIGUOUS) },
                 "words": { "type": "integer", "minimum": generate::PASSPHRASE_WORDS.start(), "maximum": generate::PASSPHRASE_WORDS.end(), "default": generate::DEFAULT_WORDS, "description": "passphrase: words from the EFF large wordlist" },
                 "separator": { "type": "string", "maxLength": generate::SEPARATOR_MAX, "default": generate::DEFAULT_SEPARATOR, "description": "passphrase: between words" },

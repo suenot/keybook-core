@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
+### Added
+- Ready symbol sets for random passwords, because sites accept different special characters: `all` (all 32 ASCII special characters), `standard` (the default set: no quotes, backslash, backtick or pipe), `basic` (`!@#$%^&*`, accepted almost everywhere) and `url-safe` (`-_.~`, nothing to escape in URLs, connection strings and .env files). One list in the core (`SYMBOL_PRESETS`), served to the app in the generator spec.
+- `keybook generate random --symbol-preset <all|standard|basic|url-safe>`; it cannot be combined with `--symbol-set`. The MCP `symbol_set` description lists the ready sets.
+
 ## [0.8.0] - 2026-12-16
 
 ### Added
