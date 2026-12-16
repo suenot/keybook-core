@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-16
+
+### Changed
+- The key file is encrypted with your password. `keybook key-store file` asks for a password (at least 12 characters, twice) and writes `~/.config/keybook/identity.age`: a standard age file with one scrypt recipient at work factor 18, the format `age -p` writes, so `age -d` and `rage -d` open it too. Version 0.10.0 wrote the key in the clear to `identity.txt`; that file still opens, and `keybook key-store file` encrypts it and removes the plain copy. KeyBook never writes its own key file in the clear any more; only a path set with `KEYBOOK_IDENTITY_FILE` (tests) stays plain.
+- `IdentityStore::load` and `save` take an optional password; a locked file without one fails with `PasswordNeeded`, a wrong one with `WrongPassword`. `StoreInfo` gains `locked`.
+
+### Added
+- `keybook key-password` changes the password of the key file. The new file is written next to the old one, read back and compared before it replaces it.
+- The CLI asks for the password in the terminal before commands that read the vault (three tries). `keybook status` says whether the key file is locked.
+- The MCP server shows a system password dialog (`osascript` on macOS, `zenity` on Linux) at the first `find_entries` or `get_secret` of a session. Cancel, five minutes without an answer or three wrong passwords refuse the call; the refusal counts toward the lockout and the audit log records an `unlock` event.
+- `Vault::needs_password`, `unlock_with`, `change_password`; `Vault::move_key` takes the password for a file target and refuses a target locked with another password.
+
 ## [0.10.0] - 2026-12-16
 
 ### Added

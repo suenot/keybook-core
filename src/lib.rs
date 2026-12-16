@@ -9,6 +9,7 @@ pub mod lastpass;
 pub mod mcp;
 pub mod model;
 pub mod privacy;
+pub mod prompt;
 pub mod totp;
 pub mod vault;
 

@@ -1,4 +1,5 @@
-use crate::identity::{IdentityStore, StoreInfo};
+use crate::identity::{self, IdentityStore, StoreInfo};
+use age::secrecy::{ExposeSecret, SecretString};
 use crate::model::{now_us, Entry, KEY_PREFIX};
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::Write;
@@ -14,6 +15,9 @@ pub struct Vault {
     /// The private key, read from the identity store once per process. Reading the Keychain item
     /// can bring up a system dialog, so a long-running program must not read it on every call.
     cached: std::sync::Mutex<Option<String>>,
+    /// The password of a locked key file, once the user has given it. Kept for the run, so a move
+    /// or a password change does not ask again; zeroed when dropped.
+    password: std::sync::Mutex<Option<SecretString>>,
 }
 
 pub fn default_dir() -> PathBuf {
@@ -46,7 +50,7 @@ pub fn find_fnox() -> PathBuf {
 
 impl Vault {
     pub fn open(dir: PathBuf, fnox_bin: PathBuf, store: IdentityStore) -> Self {
-        Vault { dir, fnox_bin, store: std::sync::Mutex::new(store), cached: std::sync::Mutex::new(None) }
+        Vault { dir, fnox_bin, store: std::sync::Mutex::new(store), cached: std::sync::Mutex::new(None), password: std::sync::Mutex::new(None) }
     }
 
     pub fn open_default() -> Self {
@@ -62,25 +66,68 @@ impl Vault {
         Ok(self.store()?.info())
     }
 
+    fn password(&self) -> Result<std::sync::MutexGuard<'_, Option<SecretString>>> {
+        self.password.lock().map_err(|_| anyhow!("password lock poisoned"))
+    }
+
+    /// The key is in a locked key file and has not been opened in this run yet.
+    pub fn needs_password(&self) -> Result<bool> {
+        let opened = self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))?.is_some();
+        Ok(!opened && self.store()?.locked())
+    }
+
+    /// Opens a locked key file with the user's password. A wrong password fails with
+    /// `identity::WrongPassword` and changes nothing.
+    pub fn unlock_with(&self, password: SecretString) -> Result<()> {
+        let store = self.store()?;
+        let key = store.load(Some(&password))?.ok_or_else(|| anyhow!("vault identity not found in {}", store.describe()))?;
+        *self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))? = Some(key);
+        *self.password()? = Some(password);
+        Ok(())
+    }
+
     /// Moves the vault key to another store: copy, read back and compare, then remove the old copy.
-    /// The encrypted entries do not change. A target that already holds a different key is left alone.
-    pub fn move_key(&self, to: IdentityStore) -> Result<StoreInfo> {
+    /// A key file is locked with `password` (KeyBook's own key file needs one). The encrypted
+    /// entries do not change. A target that already holds a different key is left alone.
+    pub fn move_key(&self, to: IdentityStore, password: Option<SecretString>) -> Result<StoreInfo> {
         let from = self.store()?;
         if from == to {
             return Ok(to.info());
         }
-        let key = self.identity()?;
-        match to.load()? {
-            Some(k) if k == key => {}
-            Some(_) => bail!("{} already holds a different key; KeyBook does not overwrite it", to.describe()),
-            None => to.save(&key)?,
+        if let Some(pw) = &password {
+            identity::check_new_password(pw.expose_secret())?;
         }
-        if to.load()?.as_deref() != Some(key.as_str()) {
+        let key = self.identity()?;
+        let pw = password.as_ref();
+        match to.load(pw) {
+            Ok(Some(k)) if k == key => {}
+            Ok(Some(_)) => bail!("{} already holds a different key; KeyBook does not overwrite it", to.describe()),
+            Ok(None) => to.save(&key, pw)?,
+            Err(e) if identity::is_wrong_password(&e) || identity::is_password_needed(&e) => {
+                bail!("{} already holds a key locked with another password; KeyBook does not overwrite it", to.describe())
+            }
+            Err(e) => return Err(e),
+        }
+        if to.load(pw)?.as_deref() != Some(key.as_str()) {
             bail!("the key read back from {} does not match; the old copy was kept", to.describe());
         }
         *self.store.lock().map_err(|_| anyhow!("key store lock poisoned"))? = to.clone();
+        *self.password()? = password;
         from.delete().with_context(|| format!("the key is now in {}, but the old copy in {} was not removed", to.describe(), from.describe()))?;
         Ok(to.info())
+    }
+
+    /// Locks the key file with a new password. The current one is checked first.
+    pub fn change_password(&self, current: SecretString, new: SecretString) -> Result<()> {
+        let store = self.store()?;
+        if !store.locked() {
+            bail!("the key is not in a key file locked with a password");
+        }
+        identity::check_new_password(new.expose_secret())?;
+        let key = store.load(Some(&current))?.ok_or_else(|| anyhow!("vault identity not found in {}", store.describe()))?;
+        store.reseal(&key, &new)?;
+        *self.password()? = Some(new);
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -94,7 +141,7 @@ impl Vault {
     fn identity(&self) -> Result<String> {
         let mut g = self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))?;
         if g.is_none() {
-            *g = self.store()?.load()?;
+            *g = self.store()?.load(self.password()?.as_ref())?;
         }
         g.clone().ok_or_else(|| anyhow!("vault identity not found in the identity store"))
     }
@@ -104,8 +151,14 @@ impl Vault {
         self.config_path().is_file()
     }
 
+    /// A vault exists and its key is there. A locked key file is not opened for this.
     pub fn is_initialized(&self) -> bool {
-        self.config_path().is_file() && self.identity().is_ok()
+        self.config_path().is_file()
+            && match self.store() {
+                Ok(s @ IdentityStore::File(_)) => s.has_key().unwrap_or(false),
+                Ok(IdentityStore::Keychain) => self.identity().is_ok(),
+                Err(_) => false,
+            }
     }
 
     /// Create the vault: fresh age identity into the identity store, public recipient into fnox.toml.
@@ -115,14 +168,14 @@ impl Vault {
             bail!("vault already exists at {}", self.dir.display());
         }
         let store = self.store()?;
-        if store.load()?.is_some() {
+        if store.has_key()? {
             bail!("an identity already exists in the identity store; refusing to overwrite it");
         }
         use age::secrecy::ExposeSecret;
         let id = age::x25519::Identity::generate();
         let secret = id.to_string().expose_secret().to_string();
         let recipient = id.to_public().to_string();
-        store.save(&secret)?;
+        store.save(&secret, self.password()?.as_ref())?;
         {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
@@ -263,35 +316,59 @@ mod key_move_tests {
         std::env::temp_dir().join(format!("kb-move-{}-{name}", std::process::id()))
     }
 
+    fn pw(s: &str) -> SecretString {
+        SecretString::from(s.to_string())
+    }
+
     #[test]
     fn move_key_copies_checks_and_removes_the_old_copy() {
         let root = tmp("ok");
-        let (a, b) = (IdentityStore::File(root.join("a/identity.txt")), IdentityStore::File(root.join("b/identity.txt")));
-        a.save("AGE-SECRET-KEY-1MOVE").unwrap();
+        let (a, b) = (IdentityStore::File(root.join("a/identity.txt")), IdentityStore::File(root.join("b/identity.age")));
+        a.save("AGE-SECRET-KEY-1MOVE", None).unwrap();
         let v = Vault::open(root.join("vault"), PathBuf::from("fnox"), a.clone());
-        let info = v.move_key(b.clone()).unwrap();
+        assert!(v.move_key(b.clone(), Some(pw("short"))).is_err(), "a short password is refused");
+        let info = v.move_key(b.clone(), Some(pw("correct horse battery"))).unwrap();
         assert_eq!(info.kind, "file");
-        assert!(info.path.unwrap().ends_with("b/identity.txt"));
-        assert_eq!(a.load().unwrap(), None, "old copy removed");
-        assert_eq!(b.load().unwrap().as_deref(), Some("AGE-SECRET-KEY-1MOVE"));
+        assert!(info.locked);
+        assert!(info.path.unwrap().ends_with("b/identity.age"));
+        assert_eq!(a.load(None).unwrap(), None, "old copy removed");
+        assert!(b.locked());
+        assert_eq!(b.load(Some(&pw("correct horse battery"))).unwrap().as_deref(), Some("AGE-SECRET-KEY-1MOVE"));
         assert_eq!(v.recovery_key().unwrap(), "AGE-SECRET-KEY-1MOVE");
-        assert!(v.key_store().unwrap().path.unwrap().ends_with("b/identity.txt"));
         // moving to where the key already is does nothing
-        v.move_key(b.clone()).unwrap();
-        assert_eq!(b.load().unwrap().as_deref(), Some("AGE-SECRET-KEY-1MOVE"));
+        v.move_key(b.clone(), None).unwrap();
+        // a new run has to give the password
+        let v2 = Vault::open(root.join("vault"), PathBuf::from("fnox"), b.clone());
+        assert!(v2.needs_password().unwrap());
+        assert!(identity::is_password_needed(&v2.recovery_key().unwrap_err()));
+        assert!(identity::is_wrong_password(&v2.unlock_with(pw("not the password")).unwrap_err()));
+        assert!(v2.needs_password().unwrap());
+        v2.unlock_with(pw("correct horse battery")).unwrap();
+        assert!(!v2.needs_password().unwrap());
+        assert_eq!(v2.recovery_key().unwrap(), "AGE-SECRET-KEY-1MOVE");
+        // change the password, then move back out of the file
+        assert!(identity::is_wrong_password(&v2.change_password(pw("not the password"), pw("a brand new password")).unwrap_err()));
+        v2.change_password(pw("correct horse battery"), pw("a brand new password")).unwrap();
+        assert_eq!(b.load(Some(&pw("a brand new password"))).unwrap().as_deref(), Some("AGE-SECRET-KEY-1MOVE"));
+        let c = IdentityStore::File(root.join("c/identity.txt"));
+        v2.move_key(c.clone(), None).unwrap();
+        assert!(!v2.key_store().unwrap().locked);
+        assert_eq!(b.load(None).unwrap(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn move_key_never_overwrites_a_different_key() {
         let root = tmp("clash");
-        let (a, b) = (IdentityStore::File(root.join("a/identity.txt")), IdentityStore::File(root.join("b/identity.txt")));
-        a.save("AGE-SECRET-KEY-1MINE").unwrap();
-        b.save("AGE-SECRET-KEY-1OTHER").unwrap();
+        let (a, b, c) = (IdentityStore::File(root.join("a/identity.txt")), IdentityStore::File(root.join("b/identity.txt")), IdentityStore::File(root.join("c/identity.age")));
+        a.save("AGE-SECRET-KEY-1MINE", None).unwrap();
+        b.save("AGE-SECRET-KEY-1OTHER", None).unwrap();
+        c.save("AGE-SECRET-KEY-1MINE", Some(&pw("someone else's password"))).unwrap();
         let v = Vault::open(root.join("vault"), PathBuf::from("fnox"), a.clone());
-        assert!(v.move_key(b.clone()).is_err());
-        assert_eq!(a.load().unwrap().as_deref(), Some("AGE-SECRET-KEY-1MINE"), "source kept");
-        assert_eq!(b.load().unwrap().as_deref(), Some("AGE-SECRET-KEY-1OTHER"), "target untouched");
+        assert!(v.move_key(b.clone(), None).is_err());
+        assert!(v.move_key(c.clone(), Some(pw("my own long password"))).is_err(), "a file locked with another password is left alone");
+        assert_eq!(a.load(None).unwrap().as_deref(), Some("AGE-SECRET-KEY-1MINE"), "source kept");
+        assert_eq!(b.load(None).unwrap().as_deref(), Some("AGE-SECRET-KEY-1OTHER"), "target untouched");
         assert!(v.key_store().unwrap().path.unwrap().ends_with("a/identity.txt"));
         std::fs::remove_dir_all(root).unwrap();
     }

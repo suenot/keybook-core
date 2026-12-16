@@ -170,6 +170,42 @@ impl Server {
         }
     }
 
+    /// Opens a locked key file once per session: the user types the KeyBook password into a
+    /// system dialog. A cancel or three wrong passwords count as a refusal, so an agent cannot keep
+    /// the dialog coming back. Some(result) is the answer to give the agent instead of the tool.
+    fn open_vault(&mut self) -> Result<Option<Value>> {
+        if !self.vault.needs_password()? {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if let Some(until) = self.guard.locked_until {
+            if now < until {
+                self.audit("unlock", "", "", "locked", "");
+                return Ok(Some(text_result("Too many refused requests. The vault stays closed for a few minutes.".into(), true)));
+            }
+            self.guard.locked_until = None;
+            self.guard.denials = 0;
+        }
+        if self.guard.last_prompt.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
+            return Ok(Some(text_result("Wait a moment before asking again.".into(), true)));
+        }
+        self.guard.last_prompt = Some(now);
+        match crate::prompt::unlock(&self.vault, crate::prompt::Reason::Agent) {
+            Ok(()) => {
+                self.audit("unlock", "", "", "granted", "");
+                Ok(None)
+            }
+            Err(e) => {
+                self.audit("unlock", "", "", "denied", "");
+                self.guard.denials += 1;
+                if self.guard.denials >= MAX_DENIALS {
+                    self.guard.locked_until = Some(Instant::now() + LOCKOUT);
+                }
+                Ok(Some(text_result(format!("The vault is locked with a password and was not opened: {}.", clean(&e.to_string(), 120)), true)))
+            }
+        }
+    }
+
     fn find(&self, args: &Value) -> Result<Value> {
         let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
         let folder = args.get("folder").and_then(Value::as_str).map(str::to_lowercase);
@@ -307,7 +343,7 @@ impl Server {
                     "protocolVersion": proto,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "keybook", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "KeyBook vault. find_entries lists names; get_secret releases a value only after the user confirms with their fingerprint; generate_password makes a new random password, passphrase, PIN or key and stores nothing."
+                    "instructions": "KeyBook vault. find_entries lists names; get_secret releases a value only after the user confirms with their fingerprint; generate_password makes a new random password, passphrase, PIN or key and stores nothing. When the vault key is in a file locked with a password, the first find_entries or get_secret shows the user a password dialog; wait for it."
                 }))
             }
             "ping" => Ok(json!({})),
@@ -316,8 +352,12 @@ impl Server {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let r = match name {
-                    "find_entries" => self.find(&args),
-                    "get_secret" => self.reveal(&args),
+                    "find_entries" | "get_secret" => match self.open_vault() {
+                        Ok(Some(refused)) => Ok(refused),
+                        Err(e) => Err(e),
+                        Ok(None) if name == "find_entries" => self.find(&args),
+                        Ok(None) => self.reveal(&args),
+                    },
                     "generate_password" => self.generate(&args),
                     _ => return id.map(|i| json!({ "jsonrpc": "2.0", "id": i, "error": { "code": -32602, "message": "unknown tool" } })),
                 };

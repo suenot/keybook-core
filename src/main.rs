@@ -1,6 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use keybook_core::generate::{self, Recipe};
+use keybook_core::identity::{store_named, IdentityStore};
+use keybook_core::prompt::{self, Reason};
 use keybook_core::{lastpass, Vault};
 use std::path::PathBuf;
 
@@ -26,12 +28,14 @@ enum Cmd {
     /// Print the vault private key (recovery key). Run it yourself in a terminal; store the output offline.
     RecoveryKey,
     /// Show where the vault key is kept (keychain, or file and its path). With an argument, move it
-    /// there: `file` keeps it in ~/.config/keybook/identity.txt (no Keychain prompts, but any program
-    /// running as you can read it), `keychain` puts it back in the Keychain.
+    /// there: `file` keeps it in ~/.config/keybook/identity.age, locked with a password you choose
+    /// (no Keychain prompts; KeyBook asks for the password once per run), `keychain` puts it back.
     KeyStore {
         #[arg(value_parser = ["keychain", "file"])]
         to: Option<String>,
     },
+    /// Change the password of the key file.
+    KeyPassword,
     /// Import a file from another password manager or browser (type is detected from the content).
     Import { path: std::path::PathBuf },
     /// Export the vault as plaintext (csv, bitwarden-csv, json, otpauth). Needs a fingerprint.
@@ -151,6 +155,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let vault = Vault::open_default();
+    // Commands that read the key open a locked key file first: the password is asked once, here.
+    let needs_key = matches!(
+        cli.cmd,
+        Cmd::ImportLastpass { .. } | Cmd::ImportAuthenticator { .. } | Cmd::List | Cmd::Import { .. } | Cmd::Export { .. } | Cmd::RecoveryKey | Cmd::Rm { .. } | Cmd::ScrubUrls { .. }
+    );
+    if needs_key {
+        prompt::unlock(&vault, Reason::Cli)?;
+    }
     match cli.cmd {
         Cmd::Init => {
             let recovery = vault.init()?;
@@ -159,13 +171,19 @@ fn main() -> Result<()> {
         }
         Cmd::Status => {
             println!("dir: {}", vault.dir().display());
-            match vault.key_store()?.path {
-                Some(p) => println!("key: file {p}"),
+            let ks = vault.key_store()?;
+            match &ks.path {
+                Some(p) if ks.locked => println!("key: file {p}, locked with a password"),
+                Some(p) => println!("key: file {p}, no password"),
                 None => println!("key: keychain"),
             }
             println!("initialized: {}", vault.is_initialized());
             if vault.is_initialized() {
-                println!("entries: {}", vault.list()?.len());
+                if vault.needs_password()? {
+                    println!("entries: locked");
+                } else {
+                    println!("entries: {}", vault.list()?.len());
+                }
             }
         }
         Cmd::ImportLastpass { path } => {
@@ -211,16 +229,38 @@ fn main() -> Result<()> {
             let info = match to {
                 None => vault.key_store()?,
                 Some(name) => {
-                    if keybook_core::identity::IdentityStore::env_fixed() {
+                    if IdentityStore::env_fixed() {
                         anyhow::bail!("KEYBOOK_IDENTITY_FILE is set, so the key stays in that file; unset it to choose a store");
                     }
-                    vault.move_key(keybook_core::identity::store_named(&name)?)?
+                    let to = store_named(&name)?;
+                    let (now, next) = (vault.key_store()?, to.info());
+                    if now.kind == next.kind && now.path == next.path {
+                        now
+                    } else {
+                        prompt::unlock(&vault, Reason::Cli)?;
+                        let password = match to {
+                            IdentityStore::File(_) => Some(prompt::new_password()?),
+                            IdentityStore::Keychain => None,
+                        };
+                        vault.move_key(to, password)?
+                    }
                 }
             };
             match info.path {
-                Some(p) => println!("file {p}"),
+                Some(p) if info.locked => println!("file {p}, locked with a password"),
+                Some(p) => println!("file {p}, no password"),
                 None => println!("keychain"),
             }
+        }
+        Cmd::KeyPassword => {
+            if !vault.key_store()?.locked {
+                anyhow::bail!("the key is not in a key file with a password; run keybook key-store file to put it there");
+            }
+            let current = prompt::current_password()?;
+            vault.unlock_with(current.clone())?;
+            let next = prompt::new_password()?;
+            vault.change_password(current, next)?;
+            println!("password changed");
         }
         Cmd::Generate { .. } => unreachable!("handled before the vault is opened"),
         Cmd::Rm { id } => vault.delete(&id)?,
