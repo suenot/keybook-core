@@ -36,6 +36,8 @@ Env: `KEYBOOK_HOME` (vault dir, default `~/Library/Application Support/KeyBook`)
 
 `keybook generate` prints a new secret on stdout and its strength in bits on stderr. It draws from the operating system's secure random source with rejection sampling, so no character is more likely than another. It needs no vault.
 
+An RSA key pair is made by AWS-LC, seeded from the same OS source. stdout gets the private key (PKCS#8 PEM, `BEGIN PRIVATE KEY`), then the public key; the strength is the security strength of the key size (NIST SP 800-56B): 112 bits for 2048, 152 for 4096, 200 for 8192. OpenSSL and `ssh-keygen -y` read the private key as it is.
+
 ```sh
 keybook generate                                        # 20 characters: A-Z, a-z, 0-9, symbols, each set at least once
 keybook generate random --length 32 --no-symbols --avoid-ambiguous
@@ -43,9 +45,11 @@ keybook generate random --symbol-set '!#%+'
 keybook generate passphrase --words 6 --separator ' '   # EFF large list, 7,776 words; --lowercase, --no-digit
 keybook generate pin --length 8
 keybook generate key --bytes 32 --encoding base64url    # hex (default), base64url, base32
+keybook generate rsa --size 4096                        # 2048, 4096 (default), 8192; public key as PEM
+keybook generate rsa --size 2048 --public openssh       # public key as one ssh-rsa line
 ```
 
-Limits: 4 to 128 characters, 3 to 16 words, 4 to 16 digits, 16 to 128 bytes. The same generator answers the MCP tool `generate_password` and the Generate button of the app.
+Limits: 4 to 128 characters, 3 to 16 words, 4 to 16 digits, 16 to 128 bytes, RSA 2048, 4096 or 8192 bits (an 8192-bit key takes 2 to 15 seconds). The same generator answers the MCP tool `generate_password` and the Generate button of the app.
 
 ## Import and export
 
@@ -67,7 +71,7 @@ claude mcp add --scope user keybook -- ~/.local/bin/keybook mcp
 - `find_entries`: names, folders, sites, usernames and which secrets exist. No secret values, no fingerprint. Returns every match; `limit` and `offset` page through them. The url is sent without its private parts: user info, query, fragment, `;` parameters and token-like path segments (a password reset link, a session id, a secret panel path) are cut, and the query matches only what is shown.
 - `keybook scrub-urls` moves those private parts out of the vault's open fields for good: the url keeps the clean part and the full url goes into the entry's notes (`Full URL: ...`), which need the fingerprint. `--dry-run` lists what would change. Running it twice changes nothing.
 - `get_secret` (password, totp_code, totp_secret, notes): the user confirms with **Touch ID** on the Mac every time, the agent's stated reason is shown in the prompt. Biometrics only, no password fallback. No fingerprint, no value.
-- `generate_password`: a new password, passphrase, PIN or key with its strength in bits (arguments as in `keybook generate`). It reads nothing from the vault, so no fingerprint; the audit log records the call, never the value.
+- `generate_password`: a new password, passphrase, PIN, key or RSA key pair with its strength in bits (arguments as in `keybook generate`). It reads nothing from the vault, so no fingerprint; the audit log records the call, never the value.
 - Three refused requests in a row pause secret access for five minutes; prompts are at least two seconds apart.
 - `keybook audit` shows the access log (`audit.log` in the vault folder: time in µs, client, entry id, field, result, reason; never a value).
 

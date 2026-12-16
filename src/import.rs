@@ -106,6 +106,7 @@ pub fn parse_csv(path: &Path) -> Result<(Vec<Entry>, Report)> {
             password,
             totp,
             notes,
+            public_key: String::new(),
             folder,
             favorite: fav == "1" || fav.eq_ignore_ascii_case("true"),
             created_us: now,
@@ -247,7 +248,7 @@ fn parse_bitwarden(v: &Value) -> Result<(Vec<Entry>, usize)> {
         let (url, username, password, totp) = (s("/login/uris/0/uri"), s("/login/username"), s("/login/password"), s("/login/totp"));
         let notes = s("/notes");
         let id = entry_id(&url, &username, &name, &folder, &password, &notes, &totp);
-        out.push(Entry { id, kind: if t == 2 { Kind::Note } else { Kind::Login }, name, url, username, password, totp, notes, folder, favorite: it.get("favorite").and_then(Value::as_bool).unwrap_or(false), created_us: now, updated_us: now });
+        out.push(Entry { id, kind: if t == 2 { Kind::Note } else { Kind::Login }, name, url, username, password, totp, notes, public_key: String::new(), folder, favorite: it.get("favorite").and_then(Value::as_bool).unwrap_or(false), created_us: now, updated_us: now });
     }
     Ok((out, skipped))
 }

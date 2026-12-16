@@ -7,6 +7,18 @@ use std::path::Path;
 
 pub const FORMATS: &[&str] = &["csv", "bitwarden-csv", "json", "otpauth"];
 
+/// Notes with the public key at the end, for formats that have no field for it.
+fn notes_of(e: &Entry) -> std::borrow::Cow<'_, str> {
+    let key = e.public_key.trim();
+    if key.is_empty() {
+        e.notes.as_str().into()
+    } else if e.notes.trim().is_empty() {
+        format!("Public key:\n{key}").into()
+    } else {
+        format!("{}\n\nPublic key:\n{key}", e.notes.trim_end()).into()
+    }
+}
+
 pub fn render(entries: &[Entry], format: &str) -> Result<Vec<u8>> {
     match format {
         // Chrome, Edge, Brave, Firefox and most others import this shape.
@@ -14,7 +26,7 @@ pub fn render(entries: &[Entry], format: &str) -> Result<Vec<u8>> {
             let mut w = csv::Writer::from_writer(vec![]);
             w.write_record(["name", "url", "username", "password", "note"])?;
             for e in entries.iter().filter(|e| e.kind == Kind::Login) {
-                w.write_record([&e.name, &e.url, &e.username, &e.password, &e.notes])?;
+                w.write_record([e.name.as_str(), &e.url, &e.username, &e.password, &notes_of(e)])?;
             }
             Ok(w.into_inner().context("csv")?)
         }
@@ -28,7 +40,7 @@ pub fn render(entries: &[Entry], format: &str) -> Result<Vec<u8>> {
                     if e.favorite { "1" } else { "" },
                     if note { "note" } else { "login" },
                     e.name.as_str(),
-                    e.notes.as_str(),
+                    &notes_of(e),
                     "",
                     "0",
                     e.url.as_str(),
@@ -74,7 +86,7 @@ mod tests {
     use crate::model::now_us;
 
     fn e(name: &str, pw: &str, totp: &str) -> Entry {
-        Entry { id: name.into(), kind: Kind::Login, name: name.into(), url: "https://a.com".into(), username: "u".into(), password: pw.into(), totp: totp.into(), notes: "line1\nline2, \"q\"".into(), folder: "F".into(), favorite: true, created_us: now_us(), updated_us: now_us() }
+        Entry { id: name.into(), kind: Kind::Login, name: name.into(), url: "https://a.com".into(), username: "u".into(), password: pw.into(), totp: totp.into(), notes: "line1\nline2, \"q\"".into(), public_key: String::new(), folder: "F".into(), favorite: true, created_us: now_us(), updated_us: now_us() }
     }
 
     #[test]
@@ -108,5 +120,17 @@ mod tests {
         let s = String::from_utf8(render(&items, "otpauth").unwrap()).unwrap();
         assert_eq!(s.lines().count(), 1);
         assert!(render(&items, "pdf").is_err());
+    }
+
+    #[test]
+    fn public_key_goes_to_the_end_of_the_notes() {
+        let mut a = e("A", "pw", "");
+        a.public_key = "ssh-rsa AAAA".into();
+        let mut b = e("B", "pw", "");
+        b.notes.clear();
+        b.public_key = "ssh-rsa BBBB\n".into();
+        assert_eq!(notes_of(&a), "line1\nline2, \"q\"\n\nPublic key:\nssh-rsa AAAA");
+        assert_eq!(notes_of(&b), "Public key:\nssh-rsa BBBB");
+        assert_eq!(notes_of(&e("C", "pw", "")), "line1\nline2, \"q\"");
     }
 }

@@ -64,6 +64,7 @@ pub fn parse(path: &Path) -> Result<(Vec<Entry>, ImportStats)> {
             password,
             totp,
             notes,
+            public_key: String::new(),
             folder,
             favorite: get(&rec, "fav") == "1",
             created_us: now,

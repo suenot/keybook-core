@@ -1,4 +1,4 @@
-//! Password generator: random characters, passphrases, PINs and keys.
+//! Password generator: random characters, passphrases, PINs, keys and RSA key pairs.
 //!
 //! Every random choice comes from the OS secure random generator (getrandom) and is drawn without
 //! modulo bias. Strength is reported as entropy in bits, computed for exactly the space the recipe
@@ -6,8 +6,14 @@
 //! inclusion-exclusion, not as length * log2(alphabet)).
 //!
 //! Passphrases use the EFF large wordlist (7776 words, CC BY 3.0 US, Electronic Frontier Foundation).
+//!
+//! RSA key pairs are made by AWS-LC (aws-lc-rs), whose generator is seeded from the OS. Their
+//! strength is the security strength of the modulus (NIST SP 800-56B Rev. 2, Appendix D), not entropy.
 
 use anyhow::{anyhow, bail, Result};
+use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der, PublicKeyX509Der};
+use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
+use aws_lc_rs::signature::KeyPair as _;
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
@@ -24,6 +30,9 @@ pub const DEFAULT_WORDS: usize = 5;
 pub const DEFAULT_SEPARATOR: &str = "-";
 pub const DEFAULT_PIN: usize = 6;
 pub const DEFAULT_KEY_BYTES: usize = 32;
+/// RSA modulus sizes in bits.
+pub const RSA_SIZES: [usize; 3] = [2048, 4096, 8192];
+pub const DEFAULT_RSA_SIZE: usize = 4096;
 pub const DEFAULT_SYMBOLS: &str = "!@#$%^&*()-_=+[]{};:,.<>?/~";
 
 /// Characters that are easy to misread: zero and capital o, one, small L and capital i, quotes.
@@ -53,6 +62,28 @@ impl std::str::FromStr for Encoding {
             "base64url" | "base64" => Ok(Encoding::Base64url),
             "base32" => Ok(Encoding::Base32),
             _ => bail!("unknown encoding {s:?}: use hex, base64url or base32"),
+        }
+    }
+}
+
+/// Text form of the public half of an RSA key pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublicFormat {
+    /// SubjectPublicKeyInfo PEM ("BEGIN PUBLIC KEY"): exchanges, OpenSSL, most libraries.
+    #[default]
+    Pem,
+    /// One "ssh-rsa AAAA..." line for authorized_keys.
+    Openssh,
+}
+
+impl std::str::FromStr for PublicFormat {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "pem" => Ok(PublicFormat::Pem),
+            "openssh" | "ssh" => Ok(PublicFormat::Openssh),
+            _ => bail!("unknown public key format {s:?}: use pem or openssh"),
         }
     }
 }
@@ -105,6 +136,15 @@ pub enum Recipe {
         #[serde(default)]
         encoding: Encoding,
     },
+    /// An RSA key pair (e = 65537): the private key in PKCS#8 PEM is the value, the public key goes
+    /// to `Generated::public_key`.
+    Rsa {
+        /// Modulus size in bits, one of RSA_SIZES.
+        #[serde(default = "d_rsa_size")]
+        size: usize,
+        #[serde(default)]
+        public_format: PublicFormat,
+    },
 }
 
 fn yes() -> bool {
@@ -128,11 +168,14 @@ fn d_pin() -> usize {
 fn d_key_bytes() -> usize {
     DEFAULT_KEY_BYTES
 }
+fn d_rsa_size() -> usize {
+    DEFAULT_RSA_SIZE
+}
 
 impl Recipe {
     /// The default recipe of every algorithm, in the order the app shows them.
     pub fn defaults() -> Vec<Recipe> {
-        ["random", "passphrase", "pin", "key"]
+        ["random", "passphrase", "pin", "key", "rsa"]
             .iter()
             .map(|a| serde_json::from_value(serde_json::json!({ "algorithm": a })).expect("default recipe"))
             .collect()
@@ -148,8 +191,11 @@ impl Default for Recipe {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Generated {
     pub value: String,
-    /// Entropy of the recipe in bits, rounded to one decimal.
+    /// Entropy of the recipe in bits, rounded to one decimal; for RSA the security strength.
     pub bits: f64,
+    /// RSA only: the public key in the format the recipe asked for. Not secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 /// Limits and defaults, so every client (app, CLI, MCP) shows the same ranges as the core enforces.
@@ -160,6 +206,7 @@ pub struct Spec {
     pub passphrase_words: [usize; 2],
     pub pin_length: [usize; 2],
     pub key_bytes: [usize; 2],
+    pub rsa_sizes: [usize; 3],
     pub separator_max: usize,
     pub ambiguous: &'static str,
 }
@@ -172,6 +219,7 @@ pub fn spec() -> Spec {
         passphrase_words: r(PASSPHRASE_WORDS),
         pin_length: r(PIN_LENGTH),
         key_bytes: r(KEY_BYTES),
+        rsa_sizes: RSA_SIZES,
         separator_max: SEPARATOR_MAX,
         ambiguous: AMBIGUOUS,
     }
@@ -211,8 +259,75 @@ pub fn generate(recipe: &Recipe) -> Result<Generated> {
             };
             (v, *bytes as f64 * 8.0)
         }
+        Recipe::Rsa { size, public_format } => return rsa_pair(*size, *public_format),
     };
-    Ok(Generated { value, bits: (bits * 10.0).round() / 10.0 })
+    Ok(Generated { value, bits: (bits * 10.0).round() / 10.0, public_key: None })
+}
+
+/// Security strength of an RSA modulus in bits (NIST SP 800-56B Rev. 2, Appendix D).
+fn rsa_strength(size: usize) -> f64 {
+    match size {
+        ..=2048 => 112.0,
+        ..=3072 => 128.0,
+        ..=4096 => 152.0,
+        ..=6144 => 176.0,
+        _ => 200.0,
+    }
+}
+
+fn rsa_pair(size: usize, public_format: PublicFormat) -> Result<Generated> {
+    let ks = match size {
+        2048 => KeySize::Rsa2048,
+        4096 => KeySize::Rsa4096,
+        8192 => KeySize::Rsa8192,
+        _ => bail!("size must be one of {}", RSA_SIZES.map(|s| s.to_string()).join(", ")),
+    };
+    let pair = RsaKeyPair::generate(ks).map_err(|_| anyhow!("rsa: key generation failed"))?;
+    let private: Pkcs8V1Der = pair.as_der().map_err(|_| anyhow!("rsa: cannot encode the private key"))?;
+    let public = match public_format {
+        PublicFormat::Pem => {
+            let der: PublicKeyX509Der = pair.public_key().as_der().map_err(|_| anyhow!("rsa: cannot encode the public key"))?;
+            pem("PUBLIC KEY", der.as_ref())
+        }
+        PublicFormat::Openssh => {
+            let k = pair.public_key();
+            openssh_rsa(k.exponent().big_endian_without_leading_zero(), k.modulus().big_endian_without_leading_zero())
+        }
+    };
+    Ok(Generated { value: pem("PRIVATE KEY", private.as_ref()), bits: rsa_strength(size), public_key: Some(public) })
+}
+
+/// RFC 7468 text: base64 in lines of 64 characters between BEGIN and END lines, ending with a newline.
+fn pem(label: &str, der: &[u8]) -> String {
+    let b64 = data_encoding::BASE64.encode(der);
+    let mut s = format!("-----BEGIN {label}-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        s.push_str(std::str::from_utf8(line).expect("base64 is ascii"));
+        s.push('\n');
+    }
+    s.push_str(&format!("-----END {label}-----\n"));
+    s
+}
+
+/// The public key as one OpenSSH line (RFC 4253 "ssh-rsa" blob: string, mpint e, mpint n).
+fn openssh_rsa(e: &[u8], n: &[u8]) -> String {
+    fn string(out: &mut Vec<u8>, b: &[u8]) {
+        out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        out.extend_from_slice(b);
+    }
+    // a positive mpint gets a zero byte in front when its top bit is set
+    fn mpint(out: &mut Vec<u8>, be: &[u8]) {
+        if be.first().is_some_and(|b| b & 0x80 != 0) {
+            string(out, &[&[0u8][..], be].concat());
+        } else {
+            string(out, be);
+        }
+    }
+    let mut blob = Vec::new();
+    string(&mut blob, b"ssh-rsa");
+    mpint(&mut blob, e);
+    mpint(&mut blob, n);
+    format!("ssh-rsa {}", data_encoding::BASE64.encode(&blob))
 }
 
 fn within(what: &str, v: usize, r: RangeInclusive<usize>) -> Result<()> {
@@ -446,10 +561,63 @@ mod tests {
         assert_eq!(r, Recipe::Pin { length: DEFAULT_PIN });
         let r: Recipe = serde_json::from_str(r#"{"algorithm":"key","encoding":"base32","words":3}"#).unwrap();
         assert_eq!(r, Recipe::Key { bytes: DEFAULT_KEY_BYTES, encoding: Encoding::Base32 });
-        assert_eq!(Recipe::defaults().len(), 4);
+        assert_eq!(Recipe::defaults().len(), 5);
         assert!(matches!(Recipe::default(), Recipe::Random { length: DEFAULT_LENGTH, .. }));
         let s = serde_json::to_value(spec()).unwrap();
         assert_eq!(s["random_length"], serde_json::json!([4, 128]));
         assert_eq!(s["defaults"][1]["algorithm"], "passphrase");
+    }
+
+    fn unpem(s: &str, label: &str) -> Vec<u8> {
+        let body = s
+            .strip_prefix(&format!("-----BEGIN {label}-----\n"))
+            .and_then(|r| r.strip_suffix(&format!("-----END {label}-----\n")))
+            .expect("pem frame");
+        assert!(body.lines().all(|l| l.len() <= 64), "lines of at most 64 characters");
+        data_encoding::BASE64.decode(body.replace('\n', "").as_bytes()).expect("base64")
+    }
+
+    #[test]
+    fn rsa_pair_is_pkcs8_with_a_matching_public_key() {
+        let g = generate(&Recipe::Rsa { size: 2048, public_format: PublicFormat::Pem }).unwrap();
+        assert_eq!(g.bits, 112.0);
+        let pair = RsaKeyPair::from_pkcs8(&unpem(&g.value, "PRIVATE KEY")).expect("pkcs8 parses");
+        assert_eq!(pair.public_modulus_len(), 256);
+        let spki: PublicKeyX509Der = pair.public_key().as_der().unwrap();
+        assert_eq!(unpem(g.public_key.as_deref().unwrap(), "PUBLIC KEY"), spki.as_ref());
+        // two calls give two different keys
+        let h = generate(&Recipe::Rsa { size: 2048, public_format: PublicFormat::Pem }).unwrap();
+        assert_ne!(g.value, h.value);
+    }
+
+    #[test]
+    fn rsa_openssh_line() {
+        let g = generate(&Recipe::Rsa { size: 2048, public_format: PublicFormat::Openssh }).unwrap();
+        let line = g.public_key.unwrap();
+        let blob = data_encoding::BASE64.decode(line.strip_prefix("ssh-rsa ").unwrap().as_bytes()).unwrap();
+        let mut at = 0;
+        let mut next = || {
+            let n = u32::from_be_bytes(blob[at..at + 4].try_into().unwrap()) as usize;
+            let v = blob[at + 4..at + 4 + n].to_vec();
+            at += 4 + n;
+            v
+        };
+        assert_eq!(next(), b"ssh-rsa");
+        assert_eq!(next(), [1, 0, 1]);
+        let n = next();
+        assert_eq!(n.len(), 257, "2048-bit modulus with its sign byte");
+        assert_eq!(n[0], 0);
+        let pair = RsaKeyPair::from_pkcs8(&unpem(&g.value, "PRIVATE KEY")).unwrap();
+        assert_eq!(&n[1..], pair.public_key().modulus().big_endian_without_leading_zero());
+    }
+
+    #[test]
+    fn rsa_sizes_and_strength() {
+        assert!(generate(&Recipe::Rsa { size: 1024, public_format: PublicFormat::Pem }).is_err());
+        assert!(generate(&Recipe::Rsa { size: 3072, public_format: PublicFormat::Pem }).is_err());
+        assert_eq!(RSA_SIZES.map(rsa_strength), [112.0, 152.0, 200.0]);
+        let r: Recipe = serde_json::from_value(serde_json::json!({ "algorithm": "rsa" })).unwrap();
+        assert_eq!(r, Recipe::Rsa { size: DEFAULT_RSA_SIZE, public_format: PublicFormat::Pem });
+        assert!(serde_json::to_value(generate(&Recipe::Pin { length: 6 }).unwrap()).unwrap().get("public_key").is_none());
     }
 }

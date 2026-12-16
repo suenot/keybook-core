@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+### Added
+- RSA key pairs in the generator: 2048, 4096 or 8192 bits, e = 65537, made by AWS-LC (aws-lc-rs) from a generator seeded by the OS. The private key is PKCS#8 PEM, the public key is PEM (SubjectPublicKeyInfo, what exchanges and OpenSSL take) or one OpenSSH `ssh-rsa` line. The strength is the security strength of the size (NIST SP 800-56B): 112, 152 and 200 bits. Checked against `openssl pkey` and `ssh-keygen -y`.
+- `keybook generate rsa --size N [--public openssh]` prints the private key, then the public key. MCP `generate_password` takes `algorithm: "rsa"`, `size` and `public_format` and returns `public_key` next to `value`.
+- `Entry.public_key`: the public half of a key pair whose private key is the password. It is not secret. CSV exports, which have no field for it, put it at the end of the notes; the JSON export keeps the field.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added

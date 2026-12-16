@@ -29,6 +29,10 @@ pub struct Entry {
     pub totp: String,
     #[serde(default)]
     pub notes: String,
+    /// Public half of a key pair whose private key is the password (an RSA key), PEM or OpenSSH.
+    /// Not secret.
+    #[serde(default)]
+    pub public_key: String,
     #[serde(default)]
     pub folder: String,
     #[serde(default)]

@@ -34,7 +34,8 @@ enum Cmd {
     /// Show the access log of the MCP server (no secret values are ever logged).
     Audit,
     /// Make a new password with the OS secure random generator. Prints only the value on stdout,
-    /// its strength in bits on stderr. Needs no vault.
+    /// its strength in bits on stderr. An RSA key pair prints the private key, then the public key.
+    /// Needs no vault.
     Generate {
         #[command(subcommand)]
         algorithm: Option<Gen>,
@@ -97,6 +98,15 @@ enum Gen {
         #[arg(long, default_value = "hex")]
         encoding: generate::Encoding,
     },
+    /// RSA key pair (e = 65537): the private key in PKCS#8 PEM, then the public key.
+    Rsa {
+        /// Key size in bits: 2048, 4096 or 8192.
+        #[arg(long, default_value_t = generate::DEFAULT_RSA_SIZE)]
+        size: usize,
+        /// Public key format: pem (BEGIN PUBLIC KEY) or openssh (ssh-rsa line).
+        #[arg(long, default_value = "pem")]
+        public: generate::PublicFormat,
+    },
 }
 
 impl From<Gen> for Recipe {
@@ -114,6 +124,7 @@ impl From<Gen> for Recipe {
             Gen::Passphrase { words, separator, lowercase, no_digit } => Recipe::Passphrase { words, separator, capitalize: !lowercase, digit: !no_digit },
             Gen::Pin { length } => Recipe::Pin { length },
             Gen::Key { bytes, encoding } => Recipe::Key { bytes, encoding },
+            Gen::Rsa { size, public } => Recipe::Rsa { size, public_format: public },
         }
     }
 }
@@ -122,7 +133,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::Generate { algorithm } = cli.cmd {
         let g = generate::generate(&algorithm.map(Recipe::from).unwrap_or_default())?;
-        println!("{}", g.value);
+        println!("{}", g.value.trim_end_matches('\n'));
+        if let Some(public) = &g.public_key {
+            println!("{}", public.trim_end_matches('\n'));
+        }
         eprintln!("{} bits", g.bits);
         return Ok(());
     }
