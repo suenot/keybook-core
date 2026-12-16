@@ -31,9 +31,30 @@ keybook recovery-key              # the key for a paper copy, keep it offline
 keybook backup ~/Backups          # copy of the vault, still encrypted, no key inside
 keybook restore                   # key back from the recovery key (forgotten password, new Keychain)
 keybook restore --from <backup>   # new Mac: the vault from a backup copy, then its key
+keybook exec CF_API_TOKEN -- wrangler deploy   # run a command with secrets as env vars (Touch ID)
+eval "$(keybook env CF_API_TOKEN)"             # load them into the current shell (Touch ID)
 ```
 
 Env: `KEYBOOK_HOME` (vault dir, default `~/Library/Application Support/KeyBook`), `KEYBOOK_FNOX` (fnox binary), `KEYBOOK_IDENTITY_FILE` (file identity store, tests only).
+
+## Secrets as environment variables
+
+Keep API tokens in KeyBook instead of `export` lines in `~/.zshrc`. An entry in the folder `env` whose name is a variable name (`CF_API_TOKEN`) is a variable; its password is the value.
+
+```sh
+keybook exec CF_API_TOKEN OTHER_TOKEN -- ./deploy.sh   # the command gets both, nothing is printed
+keybook exec -- ./deploy.sh                           # every variable of the folder
+keybook exec --folder work API_KEY -- make release    # another folder
+eval "$(keybook env CF_API_TOKEN)"                    # into the current shell
+```
+
+Each run asks for a fingerprint that names the variables and the command, and writes a line to the audit log (`keybook audit`): names and command, never a value. A missing name fails before the prompt and names what is missing. When two entries in the folder share a name, the newer one wins. `keybook env` refuses to print to a terminal, so the values do not land in scrollback by accident. `exec` replaces itself with the command, so its exit code is the command's.
+
+A script can ask for what it needs only when the caller did not pass it:
+
+```sh
+[ -n "${CF_API_TOKEN:-}" ] || exec keybook exec CF_API_TOKEN -- bash "$0" "$@"
+```
 
 ## Password generator
 

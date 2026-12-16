@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-17
+
+### Added
+- `keybook exec [NAMES...] [--folder env] -- <command>` runs a command with vault entries as environment variables: the entry name is the variable, the password is the value. Tokens can leave `~/.zshrc` and scripts still get them. No names means every variable of the folder. The command replaces the CLI, so its exit code comes through.
+- `keybook env [NAMES...]` prints `export NAME='value'` lines for `eval "$(keybook env NAME)"`, quoted for sh, bash and zsh. It refuses to print to a terminal.
+- Both ask for a fingerprint that names the variables and the command, and log names and command (never values) to the audit log. A missing or empty name fails before the prompt.
+- Library: module `envvars` (`select`, `export_lines`, `shell_quote`, `prompt_reason`, `audit`).
+
 ## [0.13.0] - 2026-12-17
 
 ### Added
