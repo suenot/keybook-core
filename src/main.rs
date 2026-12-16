@@ -57,6 +57,27 @@ enum Cmd {
     Export { format: String, path: std::path::PathBuf },
     /// Run the MCP server on stdio for agents (Claude Code and others). Secrets need a fingerprint.
     Mcp,
+    /// Run a command with vault entries as environment variables: the entry name is the variable,
+    /// the password is its value. Entries of the folder "env" unless --folder names another; no
+    /// names means every variable of the folder. Needs a fingerprint, prints nothing.
+    /// Example: keybook exec CF_API_TOKEN -- wrangler deploy
+    Exec {
+        #[arg(long, default_value = keybook_core::envvars::DEFAULT_FOLDER)]
+        folder: String,
+        /// Variable names (entry names).
+        names: Vec<String>,
+        /// The command and its arguments, after --.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Print export lines for the current shell: eval "$(keybook env CF_API_TOKEN)". Same entries
+    /// and fingerprint as exec. Refuses to print to a terminal.
+    Env {
+        #[arg(long, default_value = keybook_core::envvars::DEFAULT_FOLDER)]
+        folder: String,
+        /// Variable names (entry names).
+        names: Vec<String>,
+    },
     /// Show the access log of the MCP server (no secret values are ever logged).
     Audit,
     /// Make a new password with the OS secure random generator. Prints only the value on stdout,
@@ -168,6 +189,13 @@ impl From<Gen> for Recipe {
     }
 }
 
+/// Asks for the fingerprint to hand out variables and writes the answer to the audit log.
+fn grant(vault: &Vault, tool: &str, vars: &[(String, String)], to: &str) -> Result<()> {
+    let r = keybook_core::auth::confirm_fingerprint(&keybook_core::envvars::prompt_reason(vars, to));
+    keybook_core::envvars::audit(vault.dir(), tool, vars, to, if r.is_ok() { "granted" } else { "denied" });
+    r.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::Generate { algorithm } = cli.cmd {
@@ -179,11 +207,14 @@ fn main() -> Result<()> {
         eprintln!("{} bits", g.bits);
         return Ok(());
     }
+    if matches!(cli.cmd, Cmd::Env { .. }) && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        anyhow::bail!("keybook env prints secrets, so it does not print to a terminal. Use eval \"$(keybook env NAME...)\" or keybook exec NAME... -- command");
+    }
     let vault = Vault::open_default();
     // Commands that read the key open a locked key file first: the password is asked once, here.
     let needs_key = matches!(
         cli.cmd,
-        Cmd::ImportLastpass { .. } | Cmd::ImportAuthenticator { .. } | Cmd::List | Cmd::Import { .. } | Cmd::Export { .. } | Cmd::RecoveryKey | Cmd::Rm { .. } | Cmd::ScrubUrls { .. }
+        Cmd::ImportLastpass { .. } | Cmd::ImportAuthenticator { .. } | Cmd::List | Cmd::Import { .. } | Cmd::Export { .. } | Cmd::RecoveryKey | Cmd::Rm { .. } | Cmd::ScrubUrls { .. } | Cmd::Exec { .. } | Cmd::Env { .. }
     );
     if needs_key {
         prompt::unlock(&vault, Reason::Cli)?;
@@ -245,6 +276,18 @@ fn main() -> Result<()> {
             println!("warning: the file is plain text. Delete it when you are done.");
         }
         Cmd::Mcp => keybook_core::mcp::Server::new(vault).serve()?,
+        Cmd::Exec { folder, names, command } => {
+            use std::os::unix::process::CommandExt;
+            let vars = keybook_core::envvars::select(&vault.list()?, &folder, &names)?;
+            grant(&vault, "exec", &vars, &command.join(" "))?;
+            let err = std::process::Command::new(&command[0]).args(&command[1..]).envs(vars.iter().map(|(k, v)| (k, v))).exec();
+            anyhow::bail!("cannot run {}: {err}", command[0]);
+        }
+        Cmd::Env { folder, names } => {
+            let vars = keybook_core::envvars::select(&vault.list()?, &folder, &names)?;
+            grant(&vault, "env", &vars, "the shell that ran keybook env")?;
+            print!("{}", keybook_core::envvars::export_lines(&vars));
+        }
         Cmd::Audit => {
             let p = vault.dir().join("audit.log");
             print!("{}", std::fs::read_to_string(p).unwrap_or_default());
