@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-16
+
+### Added
+- The vault key can live in a file instead of the Keychain: `~/.config/keybook/identity.txt` (`$XDG_CONFIG_HOME/keybook` when set), mode 0600 in a 0700 folder, outside the vault folder so a copy of the vault does not carry its key. Builds without an Apple Team ID make the Keychain ask again after every update; the file stops those prompts, at the cost that any program running as the user can read it.
+- `Vault::move_key` and `keybook key-store [keychain|file]`: copy the key, read it back and compare, then remove the old copy. A target that already holds a different key is never overwritten. `keybook status` shows where the key is.
+- `Vault::key_store` and `StoreInfo` (kind, path, the default file, whether `KEYBOOK_IDENTITY_FILE` pins it) for the app.
+
+### Changed
+- `IdentityStore::from_env` is now `IdentityStore::resolve`: `KEYBOOK_IDENTITY_FILE` first, then the default key file when it exists, then the Keychain. The key's location is the setting, so the app, the CLI and the MCP server always agree.
+
 ## [0.9.0] - 2026-12-16
 
 ### Added

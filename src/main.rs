@@ -25,6 +25,13 @@ enum Cmd {
     List,
     /// Print the vault private key (recovery key). Run it yourself in a terminal; store the output offline.
     RecoveryKey,
+    /// Show where the vault key is kept (keychain, or file and its path). With an argument, move it
+    /// there: `file` keeps it in ~/.config/keybook/identity.txt (no Keychain prompts, but any program
+    /// running as you can read it), `keychain` puts it back in the Keychain.
+    KeyStore {
+        #[arg(value_parser = ["keychain", "file"])]
+        to: Option<String>,
+    },
     /// Import a file from another password manager or browser (type is detected from the content).
     Import { path: std::path::PathBuf },
     /// Export the vault as plaintext (csv, bitwarden-csv, json, otpauth). Needs a fingerprint.
@@ -152,6 +159,10 @@ fn main() -> Result<()> {
         }
         Cmd::Status => {
             println!("dir: {}", vault.dir().display());
+            match vault.key_store()?.path {
+                Some(p) => println!("key: file {p}"),
+                None => println!("key: keychain"),
+            }
             println!("initialized: {}", vault.is_initialized());
             if vault.is_initialized() {
                 println!("entries: {}", vault.list()?.len());
@@ -196,6 +207,21 @@ fn main() -> Result<()> {
             print!("{}", std::fs::read_to_string(p).unwrap_or_default());
         }
         Cmd::RecoveryKey => println!("{}", vault.recovery_key()?),
+        Cmd::KeyStore { to } => {
+            let info = match to {
+                None => vault.key_store()?,
+                Some(name) => {
+                    if keybook_core::identity::IdentityStore::env_fixed() {
+                        anyhow::bail!("KEYBOOK_IDENTITY_FILE is set, so the key stays in that file; unset it to choose a store");
+                    }
+                    vault.move_key(keybook_core::identity::store_named(&name)?)?
+                }
+            };
+            match info.path {
+                Some(p) => println!("file {p}"),
+                None => println!("keychain"),
+            }
+        }
         Cmd::Generate { .. } => unreachable!("handled before the vault is opened"),
         Cmd::Rm { id } => vault.delete(&id)?,
         Cmd::ScrubUrls { dry_run } => {

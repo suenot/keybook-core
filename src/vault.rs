@@ -1,4 +1,4 @@
-use crate::identity::IdentityStore;
+use crate::identity::{IdentityStore, StoreInfo};
 use crate::model::{now_us, Entry, KEY_PREFIX};
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::Write;
@@ -9,7 +9,8 @@ use std::process::{Command, Stdio};
 pub struct Vault {
     dir: PathBuf,
     fnox_bin: PathBuf,
-    store: IdentityStore,
+    /// Where the key is. Behind a lock because the app can move the key while it runs.
+    store: std::sync::Mutex<IdentityStore>,
     /// The private key, read from the identity store once per process. Reading the Keychain item
     /// can bring up a system dialog, so a long-running program must not read it on every call.
     cached: std::sync::Mutex<Option<String>>,
@@ -45,11 +46,41 @@ pub fn find_fnox() -> PathBuf {
 
 impl Vault {
     pub fn open(dir: PathBuf, fnox_bin: PathBuf, store: IdentityStore) -> Self {
-        Vault { dir, fnox_bin, store, cached: std::sync::Mutex::new(None) }
+        Vault { dir, fnox_bin, store: std::sync::Mutex::new(store), cached: std::sync::Mutex::new(None) }
     }
 
     pub fn open_default() -> Self {
-        Self::open(default_dir(), find_fnox(), IdentityStore::from_env())
+        Self::open(default_dir(), find_fnox(), IdentityStore::resolve())
+    }
+
+    fn store(&self) -> Result<IdentityStore> {
+        Ok(self.store.lock().map_err(|_| anyhow!("key store lock poisoned"))?.clone())
+    }
+
+    /// Where the vault key is kept. Does not read the key.
+    pub fn key_store(&self) -> Result<StoreInfo> {
+        Ok(self.store()?.info())
+    }
+
+    /// Moves the vault key to another store: copy, read back and compare, then remove the old copy.
+    /// The encrypted entries do not change. A target that already holds a different key is left alone.
+    pub fn move_key(&self, to: IdentityStore) -> Result<StoreInfo> {
+        let from = self.store()?;
+        if from == to {
+            return Ok(to.info());
+        }
+        let key = self.identity()?;
+        match to.load()? {
+            Some(k) if k == key => {}
+            Some(_) => bail!("{} already holds a different key; KeyBook does not overwrite it", to.describe()),
+            None => to.save(&key)?,
+        }
+        if to.load()?.as_deref() != Some(key.as_str()) {
+            bail!("the key read back from {} does not match; the old copy was kept", to.describe());
+        }
+        *self.store.lock().map_err(|_| anyhow!("key store lock poisoned"))? = to.clone();
+        from.delete().with_context(|| format!("the key is now in {}, but the old copy in {} was not removed", to.describe(), from.describe()))?;
+        Ok(to.info())
     }
 
     pub fn dir(&self) -> &Path {
@@ -63,7 +94,7 @@ impl Vault {
     fn identity(&self) -> Result<String> {
         let mut g = self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))?;
         if g.is_none() {
-            *g = self.store.load()?;
+            *g = self.store()?.load()?;
         }
         g.clone().ok_or_else(|| anyhow!("vault identity not found in the identity store"))
     }
@@ -83,14 +114,15 @@ impl Vault {
         if self.config_path().exists() {
             bail!("vault already exists at {}", self.dir.display());
         }
-        if self.store.load()?.is_some() {
+        let store = self.store()?;
+        if store.load()?.is_some() {
             bail!("an identity already exists in the identity store; refusing to overwrite it");
         }
         use age::secrecy::ExposeSecret;
         let id = age::x25519::Identity::generate();
         let secret = id.to_string().expose_secret().to_string();
         let recipient = id.to_public().to_string();
-        self.store.save(&secret)?;
+        store.save(&secret)?;
         {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
@@ -221,4 +253,46 @@ fn write_private(p: &Path, body: &str) -> Result<()> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)?;
     f.write_all(body.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod key_move_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("kb-move-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn move_key_copies_checks_and_removes_the_old_copy() {
+        let root = tmp("ok");
+        let (a, b) = (IdentityStore::File(root.join("a/identity.txt")), IdentityStore::File(root.join("b/identity.txt")));
+        a.save("AGE-SECRET-KEY-1MOVE").unwrap();
+        let v = Vault::open(root.join("vault"), PathBuf::from("fnox"), a.clone());
+        let info = v.move_key(b.clone()).unwrap();
+        assert_eq!(info.kind, "file");
+        assert!(info.path.unwrap().ends_with("b/identity.txt"));
+        assert_eq!(a.load().unwrap(), None, "old copy removed");
+        assert_eq!(b.load().unwrap().as_deref(), Some("AGE-SECRET-KEY-1MOVE"));
+        assert_eq!(v.recovery_key().unwrap(), "AGE-SECRET-KEY-1MOVE");
+        assert!(v.key_store().unwrap().path.unwrap().ends_with("b/identity.txt"));
+        // moving to where the key already is does nothing
+        v.move_key(b.clone()).unwrap();
+        assert_eq!(b.load().unwrap().as_deref(), Some("AGE-SECRET-KEY-1MOVE"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn move_key_never_overwrites_a_different_key() {
+        let root = tmp("clash");
+        let (a, b) = (IdentityStore::File(root.join("a/identity.txt")), IdentityStore::File(root.join("b/identity.txt")));
+        a.save("AGE-SECRET-KEY-1MINE").unwrap();
+        b.save("AGE-SECRET-KEY-1OTHER").unwrap();
+        let v = Vault::open(root.join("vault"), PathBuf::from("fnox"), a.clone());
+        assert!(v.move_key(b.clone()).is_err());
+        assert_eq!(a.load().unwrap().as_deref(), Some("AGE-SECRET-KEY-1MINE"), "source kept");
+        assert_eq!(b.load().unwrap().as_deref(), Some("AGE-SECRET-KEY-1OTHER"), "target untouched");
+        assert!(v.key_store().unwrap().path.unwrap().ends_with("a/identity.txt"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

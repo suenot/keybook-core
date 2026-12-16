@@ -13,7 +13,7 @@ The Rust library and `keybook` command-line tool under [KeyBook](https://keybook
 ## Design
 
 - Entries (logins and notes) are JSON blobs, age-encrypted and stored by [fnox](https://github.com/jdx/fnox) under keys `KB_<id>`. Nothing readable sits in `fnox.toml`: names, URLs and usernames are encrypted too.
-- The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`), never next to the vault. `keybook recovery-key` prints it for an offline backup.
+- The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`) or, if you choose, in the file `~/.config/keybook/identity.txt` (mode 0600, folder 0700), never inside the vault folder. `keybook key-store` shows where it is; `keybook key-store file` and `keybook key-store keychain` move it (copy, read back and compare, then remove the old copy). The key file, when present, is what KeyBook uses, so the app, the CLI and the MCP server always agree. `keybook recovery-key` prints the key for an offline backup.
 - fnox runs isolated (`FNOX_CONFIG_DIR` inside the vault, cleared environment), so the user's own fnox setup is untouched. Values reach fnox through stdin only.
 - Timestamps are integer microseconds (`*_us`).
 
@@ -76,7 +76,7 @@ claude mcp add --scope user keybook -- ~/.local/bin/keybook mcp
 - Three refused requests in a row pause secret access for five minutes; prompts are at least two seconds apart.
 - `keybook audit` shows the access log (`audit.log` in the vault folder: time in µs, client, entry id, field, result, reason; never a value).
 
-Limits, plainly: the fingerprint gate protects the MCP interface. It does not make the Mac a sandbox: a program running as you can still ask the Keychain for the vault key, and macOS then asks you to allow it. The test hook `KEYBOOK_TEST_AUTH` exists in debug builds only.
+Limits, plainly: the fingerprint gate protects the MCP interface. It does not make the Mac a sandbox: a program running as you can still ask the Keychain for the vault key, and macOS then asks you to allow it. With the key in a file, macOS does not ask at all: any program running as you can read it, and FileVault protects it only while the Mac is off. The test hook `KEYBOOK_TEST_AUTH` exists in debug builds only.
 
 ## Linux
 
