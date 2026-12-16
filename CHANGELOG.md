@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
+### Added
+- Password generator (`generate` module): random characters, EFF word passphrases, PINs and keys (hex, base64url, base32). It draws from the OS secure random source with rejection sampling, so every character is equally likely. The rule "each chosen set at least once" is counted exactly in the strength, which is given in bits. `spec()` gives every client the same limits and defaults.
+- `keybook generate [random|passphrase|pin|key]`: prints the value on stdout and its strength on stderr. Needs no vault.
+- MCP tool `generate_password`: the same generator for agents. It reads nothing from the vault, so it needs no fingerprint; the audit log records the call, never the value.
+- The EFF Large Wordlist (7,776 words, CC BY 3.0 US) is built into the binary.
+
 ## [0.6.0] - 2026-12-15
 
 ### Changed

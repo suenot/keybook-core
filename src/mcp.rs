@@ -1,6 +1,8 @@
 //! MCP server (stdio, JSON-RPC 2.0) for agents. Names and metadata are listed freely;
-//! every secret value needs a fingerprint confirmed on this Mac at that moment.
+//! every secret value needs a fingerprint confirmed on this Mac at that moment. New passwords
+//! come from the generator without a fingerprint: they are not vault data.
 use crate::auth::{self, AuthError};
+use crate::generate::{self, Recipe};
 use crate::model::{now_us, Entry, Kind};
 use crate::totp;
 use crate::vault::Vault;
@@ -61,6 +63,29 @@ mod prompt_tests {
     }
 }
 
+/// The recipe of a generate_password call. No algorithm means "random"; missing fields take the core defaults.
+fn recipe_from(args: &Value) -> std::result::Result<Recipe, String> {
+    let mut a = if args.is_object() { args.clone() } else { json!({}) };
+    if let Some(o) = a.as_object_mut() {
+        o.entry("algorithm").or_insert(json!("random"));
+    }
+    serde_json::from_value(a).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod generate_tests {
+    use super::recipe_from;
+    use crate::generate::{Encoding, Recipe, DEFAULT_LENGTH};
+    use serde_json::json;
+    #[test]
+    fn empty_args_give_the_default_password() {
+        assert!(matches!(recipe_from(&json!({})).unwrap(), Recipe::Random { length: DEFAULT_LENGTH, .. }));
+        assert!(matches!(recipe_from(&json!(null)).unwrap(), Recipe::Random { .. }));
+        assert_eq!(recipe_from(&json!({ "algorithm": "key", "encoding": "base64url" })).unwrap(), Recipe::Key { bytes: 32, encoding: Encoding::Base64url });
+        assert!(recipe_from(&json!({ "algorithm": "dice" })).is_err());
+    }
+}
+
 /// Paging of find_entries: (offset, limit). No limit means every match; there is no cap.
 fn window(args: &Value) -> (usize, usize) {
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -95,6 +120,26 @@ fn tools() -> Value {
                 "kind": { "type": "string", "enum": ["login", "note"] },
                 "limit": { "type": "integer", "minimum": 1, "description": "Return at most this many entries; omit to get every match" },
                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many matches first (paging)" }
+            } }
+        },
+        {
+            "name": "generate_password",
+            "description": "Make a new random password, passphrase, PIN or key with the OS secure random generator. Touches no vault entry, needs no fingerprint and stores nothing. Returns JSON {value, bits}; bits is the entropy. Every field is optional: with no arguments you get a ${len}-character password with upper and lower case letters, digits and symbols.".replace("${len}", &generate::DEFAULT_LENGTH.to_string()),
+            "inputSchema": { "type": "object", "properties": {
+                "algorithm": { "type": "string", "enum": ["random", "passphrase", "pin", "key"], "default": "random" },
+                "length": { "type": "integer", "minimum": generate::RANDOM_LENGTH.start(), "maximum": generate::RANDOM_LENGTH.end(), "description": format!("random: characters ({}-{}, default {}); pin: digits ({}-{}, default {})", generate::RANDOM_LENGTH.start(), generate::RANDOM_LENGTH.end(), generate::DEFAULT_LENGTH, generate::PIN_LENGTH.start(), generate::PIN_LENGTH.end(), generate::DEFAULT_PIN) },
+                "upper": { "type": "boolean", "default": true, "description": "random: A-Z" },
+                "lower": { "type": "boolean", "default": true, "description": "random: a-z" },
+                "digits": { "type": "boolean", "default": true, "description": "random: 0-9" },
+                "symbols": { "type": "boolean", "default": true, "description": "random: symbols from symbol_set" },
+                "symbol_set": { "type": "string", "default": generate::DEFAULT_SYMBOLS, "description": "random: symbols to draw from" },
+                "avoid_ambiguous": { "type": "boolean", "default": false, "description": format!("random: leave out {}", generate::AMBIGUOUS) },
+                "words": { "type": "integer", "minimum": generate::PASSPHRASE_WORDS.start(), "maximum": generate::PASSPHRASE_WORDS.end(), "default": generate::DEFAULT_WORDS, "description": "passphrase: words from the EFF large wordlist" },
+                "separator": { "type": "string", "maxLength": generate::SEPARATOR_MAX, "default": generate::DEFAULT_SEPARATOR, "description": "passphrase: between words" },
+                "capitalize": { "type": "boolean", "default": true, "description": "passphrase: capital first letter of each word" },
+                "digit": { "type": "boolean", "default": true, "description": "passphrase: add one digit to one word" },
+                "bytes": { "type": "integer", "minimum": generate::KEY_BYTES.start(), "maximum": generate::KEY_BYTES.end(), "default": generate::DEFAULT_KEY_BYTES, "description": "key: random bytes" },
+                "encoding": { "type": "string", "enum": ["hex", "base64url", "base32"], "default": "hex", "description": "key: text encoding" }
             } }
         },
         {
@@ -152,6 +197,22 @@ impl Server {
             .collect();
         self.audit("find_entries", "", "", "listed", "");
         Ok(text_result(serde_json::to_string(&rows)?, false))
+    }
+
+    /// A new password from the generator. The value goes only to the agent: it is not stored or logged.
+    fn generate(&self, args: &Value) -> Result<Value> {
+        let recipe = match recipe_from(args) {
+            Ok(r) => r,
+            Err(e) => return Ok(text_result(format!("Bad recipe: {}", clean(&e, 200)), true)),
+        };
+        let algorithm = serde_json::to_value(&recipe)?.get("algorithm").and_then(Value::as_str).unwrap_or("").to_string();
+        match generate::generate(&recipe) {
+            Ok(g) => {
+                self.audit("generate_password", "", &algorithm, "generated", "");
+                Ok(text_result(json!({ "value": g.value, "bits": g.bits }).to_string(), false))
+            }
+            Err(e) => Ok(text_result(clean(&e.to_string(), 200), true)),
+        }
     }
 
     fn reveal(&mut self, args: &Value) -> Result<Value> {
@@ -243,7 +304,7 @@ impl Server {
                     "protocolVersion": proto,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "keybook", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "KeyBook vault. find_entries lists names; get_secret releases a value only after the user confirms with their fingerprint."
+                    "instructions": "KeyBook vault. find_entries lists names; get_secret releases a value only after the user confirms with their fingerprint; generate_password makes a new random password, passphrase, PIN or key and stores nothing."
                 }))
             }
             "ping" => Ok(json!({})),
@@ -254,6 +315,7 @@ impl Server {
                 let r = match name {
                     "find_entries" => self.find(&args),
                     "get_secret" => self.reveal(&args),
+                    "generate_password" => self.generate(&args),
                     _ => return id.map(|i| json!({ "jsonrpc": "2.0", "id": i, "error": { "code": -32602, "message": "unknown tool" } })),
                 };
                 match r {

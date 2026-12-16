@@ -25,11 +25,27 @@ keybook import export.csv          # any supported file, prints counters only
 keybook list                      # id, kind, folder, name (no secrets)
 keybook rm <id>
 keybook scrub-urls [--dry-run]    # move tokens in urls into the notes; prints ids, names, counters
+keybook generate                  # a new password, see "Password generator"
 keybook status
 keybook recovery-key
 ```
 
 Env: `KEYBOOK_HOME` (vault dir, default `~/Library/Application Support/KeyBook`), `KEYBOOK_FNOX` (fnox binary), `KEYBOOK_IDENTITY_FILE` (file identity store, tests only).
+
+## Password generator
+
+`keybook generate` prints a new secret on stdout and its strength in bits on stderr. It draws from the operating system's secure random source with rejection sampling, so no character is more likely than another. It needs no vault.
+
+```sh
+keybook generate                                        # 20 characters: A-Z, a-z, 0-9, symbols, each set at least once
+keybook generate random --length 32 --no-symbols --avoid-ambiguous
+keybook generate random --symbol-set '!#%+'
+keybook generate passphrase --words 6 --separator ' '   # EFF large list, 7,776 words; --lowercase, --no-digit
+keybook generate pin --length 8
+keybook generate key --bytes 32 --encoding base64url    # hex (default), base64url, base32
+```
+
+Limits: 4 to 128 characters, 3 to 16 words, 4 to 16 digits, 16 to 128 bytes. The same generator answers the MCP tool `generate_password` and the Generate button of the app.
 
 ## Import and export
 
@@ -51,6 +67,7 @@ claude mcp add --scope user keybook -- ~/.local/bin/keybook mcp
 - `find_entries`: names, folders, sites, usernames and which secrets exist. No secret values, no fingerprint. Returns every match; `limit` and `offset` page through them. The url is sent without its private parts: user info, query, fragment, `;` parameters and token-like path segments (a password reset link, a session id, a secret panel path) are cut, and the query matches only what is shown.
 - `keybook scrub-urls` moves those private parts out of the vault's open fields for good: the url keeps the clean part and the full url goes into the entry's notes (`Full URL: ...`), which need the fingerprint. `--dry-run` lists what would change. Running it twice changes nothing.
 - `get_secret` (password, totp_code, totp_secret, notes): the user confirms with **Touch ID** on the Mac every time, the agent's stated reason is shown in the prompt. Biometrics only, no password fallback. No fingerprint, no value.
+- `generate_password`: a new password, passphrase, PIN or key with its strength in bits (arguments as in `keybook generate`). It reads nothing from the vault, so no fingerprint; the audit log records the call, never the value.
 - Three refused requests in a row pause secret access for five minutes; prompts are at least two seconds apart.
 - `keybook audit` shows the access log (`audit.log` in the vault folder: time in µs, client, entry id, field, result, reason; never a value).
 
@@ -66,4 +83,4 @@ The same CLI and MCP server build on Linux (needs `libdbus-1-dev` and `pkg-confi
 
 ## License
 
-Public domain under the [Unlicense](LICENSE).
+Public domain under the [Unlicense](LICENSE). The word list `assets/eff_large_wordlist.txt` is the [EFF Large Wordlist](https://www.eff.org/dice) by the Electronic Frontier Foundation, licensed under [CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/).

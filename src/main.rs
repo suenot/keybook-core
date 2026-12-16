@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use keybook_core::generate::{self, Recipe};
 use keybook_core::{lastpass, Vault};
 use std::path::PathBuf;
 
@@ -32,6 +33,12 @@ enum Cmd {
     Mcp,
     /// Show the access log of the MCP server (no secret values are ever logged).
     Audit,
+    /// Make a new password with the OS secure random generator. Prints only the value on stdout,
+    /// its strength in bits on stderr. Needs no vault.
+    Generate {
+        #[command(subcommand)]
+        algorithm: Option<Gen>,
+    },
     /// Delete one entry by id.
     Rm { id: String },
     /// Move tokens and other private parts of urls into the notes, which need a fingerprint.
@@ -43,8 +50,82 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum Gen {
+    /// Random characters (the default). Every chosen set appears at least once.
+    Random {
+        #[arg(long, default_value_t = generate::DEFAULT_LENGTH)]
+        length: usize,
+        #[arg(long)]
+        no_upper: bool,
+        #[arg(long)]
+        no_lower: bool,
+        #[arg(long)]
+        no_digits: bool,
+        #[arg(long)]
+        no_symbols: bool,
+        /// Symbols to draw from.
+        #[arg(long, default_value = generate::DEFAULT_SYMBOLS)]
+        symbol_set: String,
+        /// Leave out characters that are easy to misread: 0 O o 1 l I | and quotes.
+        #[arg(long)]
+        avoid_ambiguous: bool,
+    },
+    /// Words from the EFF large wordlist.
+    Passphrase {
+        #[arg(long, default_value_t = generate::DEFAULT_WORDS)]
+        words: usize,
+        #[arg(long, default_value = generate::DEFAULT_SEPARATOR)]
+        separator: String,
+        /// Keep words in lower case.
+        #[arg(long)]
+        lowercase: bool,
+        /// Do not add a digit.
+        #[arg(long)]
+        no_digit: bool,
+    },
+    /// Digits only.
+    Pin {
+        #[arg(long, default_value_t = generate::DEFAULT_PIN)]
+        length: usize,
+    },
+    /// Random bytes as text: API secrets, webhook tokens, keys.
+    Key {
+        #[arg(long, default_value_t = generate::DEFAULT_KEY_BYTES)]
+        bytes: usize,
+        /// hex, base64url or base32
+        #[arg(long, default_value = "hex")]
+        encoding: generate::Encoding,
+    },
+}
+
+impl From<Gen> for Recipe {
+    fn from(g: Gen) -> Recipe {
+        match g {
+            Gen::Random { length, no_upper, no_lower, no_digits, no_symbols, symbol_set, avoid_ambiguous } => Recipe::Random {
+                length,
+                upper: !no_upper,
+                lower: !no_lower,
+                digits: !no_digits,
+                symbols: !no_symbols,
+                symbol_set,
+                avoid_ambiguous,
+            },
+            Gen::Passphrase { words, separator, lowercase, no_digit } => Recipe::Passphrase { words, separator, capitalize: !lowercase, digit: !no_digit },
+            Gen::Pin { length } => Recipe::Pin { length },
+            Gen::Key { bytes, encoding } => Recipe::Key { bytes, encoding },
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Generate { algorithm } = cli.cmd {
+        let g = generate::generate(&algorithm.map(Recipe::from).unwrap_or_default())?;
+        println!("{}", g.value);
+        eprintln!("{} bits", g.bits);
+        return Ok(());
+    }
     let vault = Vault::open_default();
     match cli.cmd {
         Cmd::Init => {
@@ -98,6 +179,7 @@ fn main() -> Result<()> {
             print!("{}", std::fs::read_to_string(p).unwrap_or_default());
         }
         Cmd::RecoveryKey => println!("{}", vault.recovery_key()?),
+        Cmd::Generate { .. } => unreachable!("handled before the vault is opened"),
         Cmd::Rm { id } => vault.delete(&id)?,
         Cmd::ScrubUrls { dry_run } => {
             let all = vault.list()?;
