@@ -24,6 +24,117 @@ pub struct Vault {
     resolver: Option<Box<dyn Fn() -> IdentityStore + Send + Sync>>,
 }
 
+/// Shown when the recovery key is the key of some other vault.
+pub const NOT_THIS_VAULT: &str = "This recovery key does not open this vault.";
+/// Shown when the text is not an age private key at all.
+pub const NOT_A_KEY: &str = "This is not a recovery key. It starts with AGE-SECRET-KEY-1.";
+/// Shown when a file picked as a backup is not a KeyBook vault file.
+pub const NOT_A_BACKUP: &str = "This file is not a KeyBook backup.";
+
+/// What the stored key does for this vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyState {
+    /// The key is there and the vault is encrypted to it.
+    Ok,
+    /// No key in the store: a new Mac, a wiped Keychain, a deleted key file.
+    Missing,
+    /// A key that does not open this vault, such as the key of a second vault made here.
+    Wrong,
+}
+
+/// Where a restored key went, and what was set aside to make room (paths, a Keychain account).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Restored {
+    pub store: StoreInfo,
+    pub kept: Vec<String>,
+}
+
+/// The public keys a vault file is encrypted to: the age keys under `[providers.age]`.
+fn recipients_in(toml: &str) -> Vec<String> {
+    let mut in_age = false;
+    let mut out = Vec::new();
+    for line in toml.lines() {
+        let l = line.trim();
+        if l.starts_with('[') && l.ends_with(']') && !l.contains('"') {
+            if in_age {
+                break;
+            }
+            in_age = l == "[providers.age]";
+            continue;
+        }
+        if in_age {
+            out.extend(l.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.starts_with("age1") && w.len() > 50).map(str::to_string));
+        }
+    }
+    out
+}
+
+/// A recovery key as typed or pasted (spaces and line breaks dropped, any letter case): the key
+/// itself and its public half.
+fn parse_recovery(text: &str) -> Result<(String, String)> {
+    let key = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
+    let id: age::x25519::Identity = key.parse().map_err(|_| anyhow!(NOT_A_KEY))?;
+    Ok((key, id.to_public().to_string()))
+}
+
+/// The password a restored key file is locked with; the Keychain takes none.
+fn restore_password(to: &IdentityStore, password: Option<SecretString>) -> Result<Option<SecretString>> {
+    if IdentityStore::env_fixed() {
+        bail!("KEYBOOK_IDENTITY_FILE is set, so the key stays in that file; unset it to restore");
+    }
+    match (to, password) {
+        (IdentityStore::File(_), Some(p)) => {
+            identity::check_new_password(p.expose_secret())?;
+            Ok(Some(p))
+        }
+        (IdentityStore::File(_), None) => bail!("the key file needs a password"),
+        (IdentityStore::Keychain, _) => Ok(None),
+    }
+}
+
+/// Renames a key file out of the way to `<name>.old-<µs>`: (where it was, where it is now).
+fn set_aside(p: &Path) -> Result<(PathBuf, PathBuf)> {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let to = p.with_file_name(format!("{name}.old-{}", now_us()));
+    std::fs::rename(p, &to).with_context(|| format!("could not move {} out of the way", p.display()))?;
+    Ok((p.to_path_buf(), to))
+}
+
+/// Undoes `set_aside` after a restore that failed.
+fn put_back(kept: &[(PathBuf, PathBuf)]) {
+    for (was, now) in kept {
+        let _ = std::fs::rename(now, was);
+    }
+}
+
+/// A file name for a backup made on `now_us`: "KeyBook backup 2026-12-17.toml".
+pub fn backup_name(now_us: i64) -> String {
+    // days since 1970-01-01 to a civil date (H. Hinnant's algorithm)
+    let z = now_us.div_euclid(86_400_000_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("KeyBook backup {y:04}-{m:02}-{d:02}.toml")
+}
+
+/// `backup_name` for today in the local time zone, the date the user sees on the clock.
+pub fn backup_name_today() -> String {
+    let now = now_us();
+    // SAFETY: localtime_r only writes the `tm` it is given; a zeroed `tm` is a valid value.
+    let offset = unsafe {
+        let t = (now / 1_000_000) as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 * 1_000_000 }
+    };
+    backup_name(now + offset)
+}
+
 pub fn default_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("KEYBOOK_HOME") {
         return p.into();
@@ -155,16 +266,182 @@ impl Vault {
         self.dir.join("fnox.toml")
     }
 
-    fn identity(&self) -> Result<String> {
+    /// The key from the store, read once per run; None when the store holds none.
+    fn stored_key(&self) -> Result<Option<String>> {
         let mut g = self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))?;
         if g.is_none() {
-            let store = self.store()?;
-            *g = store.load(self.password()?.as_ref())?;
-            if g.is_none() {
-                bail!("vault identity not found in {}", store.describe());
+            *g = self.store()?.load(self.password()?.as_ref())?;
+        }
+        Ok(g.clone())
+    }
+
+    fn identity(&self) -> Result<String> {
+        match self.stored_key()? {
+            Some(k) => Ok(k),
+            None => bail!("vault identity not found in {}", self.store()?.describe()),
+        }
+    }
+
+    /// Forgets the key and the key file password read in this run: the next use reads the key
+    /// again (the Keychain) or needs the password again (a locked key file). For a manual lock.
+    pub fn forget(&self) -> Result<()> {
+        *self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))? = None;
+        *self.password()? = None;
+        Ok(())
+    }
+
+    /// The public keys this vault is encrypted to.
+    fn recipients(&self) -> Result<Vec<String>> {
+        let toml = std::fs::read_to_string(self.config_path()).context("vault file read failed")?;
+        Ok(recipients_in(&toml))
+    }
+
+    /// Whether the stored key opens this vault. Reads the key, so call it after the fingerprint
+    /// (Keychain) or the password (key file), as the first read of a run.
+    pub fn key_state(&self) -> Result<KeyState> {
+        let Some(key) = self.stored_key()? else { return Ok(KeyState::Missing) };
+        let public = parse_recovery(&key).map(|(_, p)| p).ok();
+        Ok(match public {
+            Some(p) if self.recipients()?.contains(&p) => KeyState::Ok,
+            _ => KeyState::Wrong,
+        })
+    }
+
+    /// Checks a recovery key before anything else is asked: against this vault, or against a
+    /// backup copy when there is no vault yet.
+    pub fn recovery_fits(&self, text: &str, backup: Option<&Path>) -> Result<()> {
+        let (_, public) = parse_recovery(text)?;
+        let publics = match backup {
+            Some(b) => recipients_in(&std::fs::read_to_string(b).map_err(|_| anyhow!(NOT_A_BACKUP))?),
+            None => self.recipients()?,
+        };
+        if publics.is_empty() {
+            bail!(NOT_A_BACKUP);
+        }
+        if !publics.contains(&public) {
+            bail!(NOT_THIS_VAULT);
+        }
+        Ok(())
+    }
+
+    /// The recovery key, cleaned up, when it is the key this vault is encrypted to.
+    fn check_recovery(&self, text: &str) -> Result<String> {
+        let (key, public) = parse_recovery(text)?;
+        if !self.recipients()?.contains(&public) {
+            bail!(NOT_THIS_VAULT);
+        }
+        Ok(key)
+    }
+
+    /// Puts the vault key back from the recovery key: into the Keychain, or into KeyBook's key
+    /// file locked with a new `password`. For a lost key (a new Mac, a wiped Keychain, a deleted
+    /// key file) or a forgotten password. The recovery key must be the key this vault is encrypted
+    /// to. A key file in the way is renamed to `<name>.old-<µs>` and a different key in the
+    /// Keychain is kept under another account name, so nothing is deleted. The entries do not change.
+    pub fn restore_key(&self, recovery: &str, to: IdentityStore, password: Option<SecretString>) -> Result<Restored> {
+        self.restore_into(recovery, to, password, &[IdentityStore::default_file(), IdentityStore::legacy_file()])
+    }
+
+    /// `restore_key` with the key files KeyBook would read given explicitly (tests).
+    fn restore_into(&self, recovery: &str, to: IdentityStore, password: Option<SecretString>, key_files: &[PathBuf]) -> Result<Restored> {
+        if !self.has_config() {
+            bail!("there is no vault at {}; restore the vault file first", self.dir.display());
+        }
+        let key = self.check_recovery(recovery)?;
+        let pw = restore_password(&to, password)?;
+        // A key file is read before the Keychain, so every one is in the way of a Keychain
+        // restore; for a file restore only the file it goes to.
+        let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for f in key_files {
+            let in_way = match &to {
+                IdentityStore::File(p) => p == f,
+                IdentityStore::Keychain => true,
+            };
+            if in_way && f.is_file() {
+                match set_aside(f) {
+                    Ok(m) => kept.push(m),
+                    Err(e) => {
+                        put_back(&kept);
+                        return Err(e);
+                    }
+                }
             }
         }
-        g.clone().ok_or_else(|| anyhow!("vault identity not found"))
+        let mut notes: Vec<String> = kept.iter().map(|(_, m)| m.display().to_string()).collect();
+        let written = (|| -> Result<()> {
+            if to == IdentityStore::Keychain {
+                if let Some(old) = identity::keychain_set_aside(&key)? {
+                    notes.push(format!("Keychain item {old}"));
+                }
+            }
+            to.save(&key, pw.as_ref())?;
+            if to.load(pw.as_ref())?.as_deref() != Some(key.as_str()) {
+                bail!("the key read back from {} does not match", to.describe());
+            }
+            Ok(())
+        })();
+        if let Err(e) = written {
+            put_back(&kept);
+            return Err(e);
+        }
+        *self.store.lock().map_err(|_| anyhow!("key store lock poisoned"))? = to.clone();
+        *self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))? = Some(key);
+        *self.password()? = pw;
+        Ok(Restored { store: to.info(), kept: notes })
+    }
+
+    /// Copies the vault file to `to`: every entry, still encrypted, and not the key. The copy
+    /// opens only with this vault's key (the recovery key), so it can go on any drive or into any
+    /// cloud folder. Written next to `to`, then renamed over it. Returns its size in bytes.
+    pub fn backup_to(&self, to: &Path) -> Result<u64> {
+        if !self.has_config() {
+            bail!("there is no vault at {}", self.dir.display());
+        }
+        let bytes = std::fs::read(self.config_path()).context("vault file read failed")?;
+        if recipients_in(&String::from_utf8_lossy(&bytes)).is_empty() {
+            bail!("the vault file names no age key; it is not a KeyBook vault");
+        }
+        if to.canonicalize().ok() == self.config_path().canonicalize().ok() {
+            bail!("pick a place outside the vault folder for the backup");
+        }
+        let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| anyhow!("the backup needs a file name"))?;
+        let tmp = to.with_file_name(format!(".{name}.part"));
+        let _ = std::fs::remove_file(&tmp);
+        write_private(&tmp, &String::from_utf8_lossy(&bytes)).context("backup write failed")?;
+        std::fs::rename(&tmp, to).context("backup write failed")?;
+        Ok(bytes.len() as u64)
+    }
+
+    /// Makes this the vault from a backup copy and puts its key back from the recovery key. Only
+    /// where no vault exists yet. The copy and the key are checked against each other before
+    /// anything is written; when the key cannot be stored, the copied vault file is removed again.
+    pub fn restore_from(&self, backup: &Path, recovery: &str, to: IdentityStore, password: Option<SecretString>) -> Result<Restored> {
+        self.restore_from_into(backup, recovery, to, password, &[IdentityStore::default_file(), IdentityStore::legacy_file()])
+    }
+
+    fn restore_from_into(&self, backup: &Path, recovery: &str, to: IdentityStore, password: Option<SecretString>, key_files: &[PathBuf]) -> Result<Restored> {
+        if self.has_config() {
+            bail!("a vault already exists at {}; KeyBook does not replace it", self.dir.display());
+        }
+        let text = std::fs::read_to_string(backup).map_err(|_| anyhow!(NOT_A_BACKUP))?;
+        let publics = recipients_in(&text);
+        if publics.is_empty() {
+            bail!(NOT_A_BACKUP);
+        }
+        let (_, public) = parse_recovery(recovery)?;
+        if !publics.contains(&public) {
+            bail!(NOT_THIS_VAULT);
+        }
+        let password = restore_password(&to, password)?;
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir.join("fnox-config"))?;
+        }
+        write_private(&self.config_path(), &text).context("vault file write failed")?;
+        self.restore_into(recovery, to, password, key_files).inspect_err(|_| {
+            let _ = std::fs::remove_file(self.config_path());
+        })
     }
 
     /// A vault was created here (its config exists). Does not read the key, so it never shows a Keychain dialog.
@@ -396,6 +673,94 @@ mod key_move_tests {
         // a vault opened on a fixed store does not follow
         let fixed = Vault::open(root.join("vault"), PathBuf::from("fnox"), old.clone());
         assert!(fixed.recovery_key().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A vault folder whose fnox.toml is encrypted to `key` (no entries; fnox is not needed).
+    fn vault_for(root: &Path, key: &age::x25519::Identity, store: IdentityStore) -> Vault {
+        let dir = root.join("vault");
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = format!("default_provider = \"age\"\n\n[providers.age]\ntype = \"age\"\nrecipients = [\"{}\"]\n\n[secrets]\n", key.to_public());
+        std::fs::write(dir.join("fnox.toml"), toml).unwrap();
+        Vault::open(dir, PathBuf::from("fnox"), store)
+    }
+
+    fn secret(id: &age::x25519::Identity) -> String {
+        id.to_string().expose_secret().to_string()
+    }
+
+    #[test]
+    fn restore_puts_a_forgotten_password_key_back_and_keeps_the_old_file() {
+        let root = tmp("restore");
+        let (mine, other) = (age::x25519::Identity::generate(), age::x25519::Identity::generate());
+        let file = root.join("cfg/identity.age");
+        let store = IdentityStore::File(file.clone());
+        store.save(&secret(&mine), Some(&pw("a password I forgot"))).unwrap();
+        let v = vault_for(&root, &mine, store.clone());
+        let files = [file.clone(), root.join("cfg/identity.txt")];
+        let e = v.restore_into("not a key", store.clone(), Some(pw("a brand new password")), &files).unwrap_err();
+        assert_eq!(e.to_string(), NOT_A_KEY);
+        let e = v.restore_into(&secret(&other), store.clone(), Some(pw("a brand new password")), &files).unwrap_err();
+        assert_eq!(e.to_string(), NOT_THIS_VAULT);
+        assert!(v.restore_into(&secret(&mine), store.clone(), Some(pw("short")), &files).is_err(), "a short password is refused");
+        assert!(file.is_file(), "nothing moved before the checks pass");
+        // typed from paper: lower case, broken over lines
+        let typed = secret(&mine).to_lowercase().replace("-1", "-1\n  ");
+        let r = v.restore_into(&typed, store.clone(), Some(pw("a brand new password")), &files).unwrap();
+        assert!(r.store.locked);
+        assert_eq!(r.kept.len(), 1);
+        assert!(r.kept[0].contains("identity.age.old-"), "old file renamed: {:?}", r.kept);
+        assert!(Path::new(&r.kept[0]).is_file());
+        assert_eq!(store.load(Some(&pw("a brand new password"))).unwrap().as_deref(), Some(secret(&mine).as_str()));
+        assert_eq!(v.key_state().unwrap(), KeyState::Ok);
+        let again = Vault::open(root.join("vault"), PathBuf::from("fnox"), store.clone());
+        again.unlock_with(pw("a brand new password")).unwrap();
+        assert_eq!(again.key_state().unwrap(), KeyState::Ok);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn key_state_tells_missing_from_wrong() {
+        let root = tmp("state");
+        let (mine, other) = (age::x25519::Identity::generate(), age::x25519::Identity::generate());
+        let store = IdentityStore::File(root.join("cfg/identity.txt"));
+        let v = vault_for(&root, &mine, store.clone());
+        assert_eq!(v.key_state().unwrap(), KeyState::Missing);
+        store.save(&secret(&other), None).unwrap();
+        let v = Vault::open(root.join("vault"), PathBuf::from("fnox"), store.clone());
+        assert_eq!(v.key_state().unwrap(), KeyState::Wrong);
+        v.forget().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_then_restore_on_a_new_mac() {
+        let root = tmp("backup");
+        let (mine, other) = (age::x25519::Identity::generate(), age::x25519::Identity::generate());
+        let v = vault_for(&root, &mine, IdentityStore::File(root.join("cfg/identity.txt")));
+        let copy = root.join("drive/KeyBook backup.toml");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        let n = v.backup_to(&copy).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(root.join("vault/fnox.toml")).unwrap());
+        assert_eq!(n, std::fs::metadata(&copy).unwrap().len());
+        assert!(v.backup_to(&root.join("vault/fnox.toml")).is_err(), "the vault file is not its own backup");
+        // a new Mac: no vault, no key
+        let key = root.join("new/cfg/identity.age");
+        let store = IdentityStore::File(key.clone());
+        let files = [key.clone()];
+        let fresh = Vault::open(root.join("new/vault"), PathBuf::from("fnox"), store.clone());
+        let not_backup = root.join("drive/notes.txt");
+        std::fs::write(&not_backup, "hello").unwrap();
+        assert_eq!(fresh.restore_from_into(&not_backup, &secret(&mine), store.clone(), Some(pw("a brand new password")), &files).unwrap_err().to_string(), NOT_A_BACKUP);
+        assert_eq!(fresh.restore_from_into(&copy, &secret(&other), store.clone(), Some(pw("a brand new password")), &files).unwrap_err().to_string(), NOT_THIS_VAULT);
+        assert!(!fresh.has_config(), "nothing written for a wrong key");
+        let r = fresh.restore_from_into(&copy, &secret(&mine), store.clone(), Some(pw("a brand new password")), &files).unwrap();
+        assert!(r.kept.is_empty());
+        assert!(fresh.has_config());
+        assert_eq!(fresh.key_state().unwrap(), KeyState::Ok);
+        assert!(fresh.restore_from_into(&copy, &secret(&mine), store.clone(), Some(pw("a brand new password")), &files).is_err(), "an existing vault is not replaced");
+        assert_eq!(backup_name(1_797_465_600_000_000), "KeyBook backup 2026-12-17.toml");
+        assert_eq!(backup_name(0), "KeyBook backup 1970-01-01.toml");
         std::fs::remove_dir_all(root).unwrap();
     }
 

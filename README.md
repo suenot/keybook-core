@@ -13,7 +13,7 @@ The Rust library and `keybook` command-line tool under [KeyBook](https://keybook
 ## Design
 
 - Entries (logins and notes) are JSON blobs, age-encrypted and stored by [fnox](https://github.com/jdx/fnox) under keys `KB_<id>`. Nothing readable sits in `fnox.toml`: names, URLs and usernames are encrypted too.
-- The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`) or, if you choose, in the file `~/.config/keybook/identity.age` locked with your password (mode 0600, folder 0700), never inside the vault folder. The file is a standard age file with a passphrase (scrypt, work factor 18), the format `age -p` writes, so `age -d` and `rage -d` open it too. The password needs at least 12 characters. `keybook key-store` shows where the key is; `keybook key-store file` and `keybook key-store keychain` move it (copy, read back and compare, then remove the old copy); `keybook key-password` changes the password. With the key in the file, the CLI asks for the password in the terminal and the MCP server shows a system password dialog once per session. The key file, when present, is what KeyBook uses, so the app, the CLI and the MCP server always agree. A key file that version 0.10.0 left unencrypted (`identity.txt`) still opens; `keybook key-store file` encrypts it and removes the plain copy. `keybook recovery-key` prints the key for an offline backup.
+- The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`) or, if you choose, in the file `~/.config/keybook/identity.age` locked with your password (mode 0600, folder 0700), never inside the vault folder. The file is a standard age file with a passphrase (scrypt, work factor 18), the format `age -p` writes, so `age -d` and `rage -d` open it too. The password needs at least 12 characters. `keybook key-store` shows where the key is; `keybook key-store file` and `keybook key-store keychain` move it (copy, read back and compare, then remove the old copy); `keybook key-password` changes the password. With the key in the file, the CLI asks for the password in the terminal and the MCP server shows a system password dialog once per session. The key file, when present, is what KeyBook uses, so the app, the CLI and the MCP server always agree. A key file that version 0.10.0 left unencrypted (`identity.txt`) still opens; `keybook key-store file` encrypts it and removes the plain copy. `keybook recovery-key` prints the key for an offline backup. `keybook backup` copies the vault file (entries stay encrypted) and `keybook restore` puts the key back from the recovery key; a key already in its place is renamed, never deleted.
 - fnox runs isolated (`FNOX_CONFIG_DIR` inside the vault, cleared environment), so the user's own fnox setup is untouched. Values reach fnox through stdin only.
 - Timestamps are integer microseconds (`*_us`).
 
@@ -27,7 +27,10 @@ keybook rm <id>
 keybook scrub-urls [--dry-run]    # move tokens in urls into the notes; prints ids, names, counters
 keybook generate                  # a new password, see "Password generator"
 keybook status
-keybook recovery-key
+keybook recovery-key              # the key for a paper copy, keep it offline
+keybook backup ~/Backups          # copy of the vault, still encrypted, no key inside
+keybook restore                   # key back from the recovery key (forgotten password, new Keychain)
+keybook restore --from <backup>   # new Mac: the vault from a backup copy, then its key
 ```
 
 Env: `KEYBOOK_HOME` (vault dir, default `~/Library/Application Support/KeyBook`), `KEYBOOK_FNOX` (fnox binary), `KEYBOOK_IDENTITY_FILE` (file identity store, tests only).

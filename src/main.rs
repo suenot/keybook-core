@@ -27,6 +27,21 @@ enum Cmd {
     List,
     /// Print the vault private key (recovery key). Run it yourself in a terminal; store the output offline.
     RecoveryKey,
+    /// Save a copy of the vault file: every entry, still encrypted, without the key. It opens only
+    /// with the recovery key, so it can go on any drive or into any cloud folder. A folder gets a
+    /// file named "KeyBook backup <date>.toml".
+    Backup { path: PathBuf },
+    /// Put the vault key back from the recovery key: a new Mac, a wiped Keychain, a deleted key
+    /// file or a forgotten password. With --from, first make this the vault from a backup copy
+    /// (only where there is no vault yet). The key goes to the key file when one exists, else to
+    /// the Keychain; --to picks. Old key copies are renamed, never deleted.
+    Restore {
+        /// A backup made with `keybook backup` or the app.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        #[arg(long, value_parser = ["keychain", "file"])]
+        to: Option<String>,
+    },
     /// Show where the vault key is kept (keychain, or file and its path). With an argument, move it
     /// there: `file` keeps it in ~/.config/keybook/identity.age, locked with a password you choose
     /// (no Keychain prompts; KeyBook asks for the password once per run), `keychain` puts it back.
@@ -235,6 +250,37 @@ fn main() -> Result<()> {
             print!("{}", std::fs::read_to_string(p).unwrap_or_default());
         }
         Cmd::RecoveryKey => println!("{}", vault.recovery_key()?),
+        Cmd::Backup { path } => {
+            let path = if path.is_dir() { path.join(keybook_core::vault::backup_name_today()) } else { path };
+            let n = vault.backup_to(&path)?;
+            println!("backup: {} ({n} bytes)", path.display());
+            println!("It holds every entry, still encrypted, and not the key: it opens only with your recovery key.");
+        }
+        Cmd::Restore { from, to } => {
+            let to = match to {
+                Some(name) => store_named(&name)?,
+                None if [IdentityStore::default_file(), IdentityStore::legacy_file()].iter().any(|f| f.is_file()) => IdentityStore::File(IdentityStore::default_file()),
+                None => IdentityStore::Keychain,
+            };
+            let key = prompt::recovery_key()?;
+            vault.recovery_fits(&key, from.as_deref())?;
+            let password = match to {
+                IdentityStore::File(_) => Some(prompt::new_password()?),
+                IdentityStore::Keychain => None,
+            };
+            let r = match from {
+                Some(b) => vault.restore_from(&b, &key, to, password)?,
+                None => vault.restore_key(&key, to, password)?,
+            };
+            match r.store.path {
+                Some(p) => println!("key: file {p}, locked with a password"),
+                None => println!("key: keychain"),
+            }
+            for k in r.kept {
+                println!("old key kept: {k}");
+            }
+            println!("entries: {}", vault.list()?.len());
+        }
         Cmd::KeyStore { to } => {
             let info = match to {
                 None => vault.key_store()?,

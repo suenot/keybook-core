@@ -1,6 +1,6 @@
 [package]
 name = "keybook-core"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2024"
 
 description = "KeyBook vault core: encrypted entries on top of fnox (age)"
@@ -15,6 +15,7 @@ name = "keybook"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 age = "0.13.0"
 anyhow = "1.0.105"
 aws-lc-rs = { version = "1.20.0", features = ["ring-io"] }

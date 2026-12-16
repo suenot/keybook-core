@@ -226,6 +226,19 @@ impl IdentityStore {
     }
 }
 
+/// Before a restore writes `key` into the Keychain: a different key already there is kept under
+/// the account name `vault-identity.old-<µs>` instead of being overwritten. Returns that name.
+pub fn keychain_set_aside(key: &str) -> Result<Option<String>> {
+    match system::load()? {
+        Some(old) if old.trim() != key => {
+            let account = format!("{ACCOUNT}.old-{}", crate::model::now_us());
+            system::save_as(&account, &old)?;
+            Ok(Some(account))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Parses "keychain" or "file" (the default key file) for the CLI and the app.
 pub fn store_named(name: &str) -> Result<IdentityStore> {
     match name {
@@ -251,7 +264,11 @@ mod system {
     }
 
     pub fn save(identity: &str) -> Result<()> {
-        security_framework::passwords::set_generic_password(SERVICE, ACCOUNT, identity.as_bytes()).context("keychain write failed")
+        save_as(ACCOUNT, identity)
+    }
+
+    pub fn save_as(account: &str, identity: &str) -> Result<()> {
+        security_framework::passwords::set_generic_password(SERVICE, account, identity.as_bytes()).context("keychain write failed")
     }
 
     pub fn delete() -> Result<()> {
@@ -270,6 +287,12 @@ mod system {
 
     fn entry() -> Result<keyring::Entry> {
         keyring::Entry::new(SERVICE, ACCOUNT).map_err(|e| anyhow!("secret service unavailable: {e}"))
+    }
+
+    pub fn save_as(account: &str, identity: &str) -> Result<()> {
+        keyring::Entry::new(SERVICE, account)
+            .and_then(|e| e.set_password(identity))
+            .map_err(|e| anyhow!("secret service write failed: {e}"))
     }
 
     pub fn load() -> Result<Option<String>> {
@@ -299,6 +322,9 @@ mod system {
         bail!("no system key store on this platform; keep the key in a file")
     }
     pub fn save(_identity: &str) -> Result<()> {
+        bail!("no system key store on this platform; keep the key in a file")
+    }
+    pub fn save_as(_account: &str, _identity: &str) -> Result<()> {
         bail!("no system key store on this platform; keep the key in a file")
     }
     pub fn delete() -> Result<()> {

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-17
+
+### Added
+- `keybook backup <path>` saves a copy of the vault file: every entry, still encrypted, without the key. A folder gets a file named "KeyBook backup <date>.toml" (local date). The copy opens only with the recovery key, so it can go on any drive or into any cloud folder.
+- `keybook restore [--from <backup>] [--to keychain|file]` puts the vault key back from the recovery key: a new Mac, a wiped Keychain, a deleted key file or a forgotten password. The key is checked against the vault before anything is written, and before a new password is asked. A different key already in its place is renamed (`identity.age.old-<µs>`, Keychain account `vault-identity.old-<µs>`), never deleted. With `--from`, a backup copy first becomes the vault, only where there is no vault yet.
+- Library: `Vault::key_state` (ok, missing, wrong), `recovery_fits`, `restore_key`, `restore_from`, `backup_to`, `forget`, `vault::backup_name_today`, `identity::keychain_set_aside`, `prompt::recovery_key`.
+
+### Changed
+- Wrong input gets plain errors: "This is not a recovery key. It starts with AGE-SECRET-KEY-1.", "This recovery key does not open this vault.", "This file is not a KeyBook backup."
+
 ## [0.12.1] - 2026-12-16
 
 ### Fixed

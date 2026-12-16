@@ -112,6 +112,22 @@ pub fn unlock(vault: &Vault, reason: Reason) -> Result<()> {
     bail!("wrong password {TRIES} times")
 }
 
+/// The recovery key: hidden in a terminal, else the first line of stdin
+/// (`pbpaste | keybook restore`). Spaces and line breaks inside it are fine.
+pub fn recovery_key() -> Result<String> {
+    let k = if has_terminal() {
+        rpassword::prompt_password("Recovery key (AGE-SECRET-KEY-1...): ").context("recovery key read failed")?
+    } else {
+        let mut s = String::new();
+        std::io::stdin().read_line(&mut s).context("recovery key read failed")?;
+        s
+    };
+    if k.trim().is_empty() {
+        bail!("no recovery key given");
+    }
+    Ok(k)
+}
+
 /// The current password, asked in the terminal.
 pub fn current_password() -> Result<SecretString> {
     if !has_terminal() {
