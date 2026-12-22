@@ -26,6 +26,11 @@ const TRIES: usize = 3;
 #[error("the KeyBook agent stopped")]
 struct Gone;
 
+/// It is there and gives no answer in time.
+#[derive(Debug, thiserror::Error)]
+#[error("the KeyBook agent does not answer")]
+struct Silent;
+
 /// A connection to the agent.
 pub struct Client {
     dir: PathBuf,
@@ -161,7 +166,7 @@ impl Client {
         }
         let agent: Hello = match self.call(&Request::Hello { protocol: PROTOCOL }, Some(QUICK)) {
             Ok(h) => h,
-            Err(e) if e.is::<Gone>() => return Err(e),
+            Err(e) if e.is::<Gone>() || e.is::<Silent>() => return Err(e),
             Err(_) => return Ok(Fit::Replace),
         };
         Ok(fit(&Hello { build: build_of(&program_file()?), ..hello() }, &agent))
@@ -175,8 +180,11 @@ impl Client {
         let sent = self.link.get_mut().write_all(line.as_bytes());
         line.zeroize();
         sent.map_err(|_| Gone)?;
-        if self.link.read_line(&mut line).map_err(|_| Gone)? == 0 {
-            return Err(Gone.into());
+        match self.link.read_line(&mut line) {
+            Ok(0) => return Err(Gone.into()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err(Silent.into()),
+            Err(_) => return Err(Gone.into()),
         }
         let answer = serde_json::from_str::<Answer>(&line).context("the KeyBook agent gave an answer that makes no sense");
         line.zeroize();
@@ -299,6 +307,14 @@ mod tests {
             let e = c.call::<()>(&Request::Lock, limit).unwrap_err();
             assert!(e.is::<Gone>(), "{e}");
         }
+    }
+
+    #[test]
+    fn an_agent_that_says_nothing_is_not_taken_for_one_that_left() {
+        let (here, _there) = UnixStream::pair().unwrap();
+        let mut c = Client { dir: PathBuf::new(), link: BufReader::new(here) };
+        let e = c.call::<()>(&Request::Lock, Some(Duration::from_millis(20))).unwrap_err();
+        assert!(!e.is::<Gone>(), "a lock that nobody confirmed must not count as done");
     }
 
     #[test]
