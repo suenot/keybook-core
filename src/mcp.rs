@@ -1,67 +1,26 @@
-//! MCP server (stdio, JSON-RPC 2.0) for agents. Names and metadata are listed freely;
-//! every secret value needs a fingerprint confirmed on this Mac at that moment. New passwords
-//! come from the generator without a fingerprint: they are not vault data.
-use crate::auth::{self, AuthError};
+//! MCP server (stdio, JSON-RPC 2.0) for agents. It holds no key: names and secrets come from the
+//! KeyBook agent process (`crate::agent`), which asks the user for the password and the fingerprint
+//! as often as the protection mode says. New passwords come from the generator without a
+//! fingerprint: they are not vault data.
+use crate::agent::{Asker, Client, Failure, FailureKind, Listed};
+use crate::audit::{self, clean, Event};
 use crate::generate::{self, Recipe};
+use crate::model::Kind;
 use crate::seed;
-use crate::model::{now_us, Entry, Kind};
-use crate::totp;
 use crate::vault::Vault;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::time::{Duration, Instant};
 
 const PROTOCOL: &str = "2025-06-18";
-const MAX_DENIALS: u32 = 3;
-const LOCKOUT: Duration = Duration::from_secs(300);
-const MIN_GAP: Duration = Duration::from_secs(2);
-
-struct Guard {
-    denials: u32,
-    locked_until: Option<Instant>,
-    last_prompt: Option<Instant>,
-}
 
 pub struct Server {
     vault: Vault,
+    /// What the agent calls itself in "initialize". Only a claim: the program name in the prompt
+    /// comes from the system.
     client: String,
-    guard: Guard,
-}
-
-/// Text that came from the agent or the vault and goes into the fingerprint prompt or the log:
-/// no control or invisible direction characters, and no double quotes, so it cannot close the
-/// quotation marks around it and fake the shape of the prompt.
-fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control() && !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
-        .map(|c| if c == '"' { '\'' } else { c })
-        .take(max)
-        .collect()
-}
-
-/// Name of the program that started this server, read from the system, not from the client's
-/// own words. The client name in "initialize" is only a claim.
-fn parent_program() -> String {
-    let ppid = std::os::unix::process::parent_id();
-    std::process::Command::new("ps")
-        .args(["-o", "comm=", "-p", &ppid.to_string()])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().rsplit('/').next().unwrap_or("").to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| clean(&s, 40))
-        .unwrap_or_else(|| "unknown program".into())
-}
-
-#[cfg(test)]
-mod prompt_tests {
-    use super::clean;
-    #[test]
-    fn quotes_and_hidden_characters_cannot_shape_the_prompt() {
-        let s = clean("ok\" Reason: \"x\u{202E}\nyes", 100);
-        assert!(!s.contains('"') && !s.contains('\n') && !s.contains('\u{202E}'));
-    }
+    /// One connection for the whole session: in the Manual mode the password counts for it.
+    agent: Option<Client>,
 }
 
 /// The recipe of a generate_password call. No algorithm means "random"; missing fields take the core defaults.
@@ -110,6 +69,58 @@ mod window_tests {
     }
 }
 
+/// The entries a find_entries call asks for. Queries match only what is shown.
+fn matching(all: Vec<Listed>, args: &Value) -> Vec<Value> {
+    let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
+    let folder = args.get("folder").and_then(Value::as_str).map(str::to_lowercase);
+    let kind = args.get("kind").and_then(Value::as_str);
+    let (offset, limit) = window(args);
+    all.into_iter()
+        .filter(|e| match kind { Some("login") => e.kind == Kind::Login, Some("note") => e.kind == Kind::Note, _ => true })
+        .filter(|e| folder.as_ref().is_none_or(|f| e.folder.to_lowercase() == *f))
+        .filter(|e| q.is_empty() || format!("{} {} {} {}", e.name, e.url, e.username, e.folder).to_lowercase().contains(&q))
+        .skip(offset)
+        .take(limit)
+        .map(|e| json!({
+            "id": e.id, "name": e.name, "folder": e.folder,
+            "kind": if e.kind == Kind::Note { "note" } else { "login" },
+            "url": e.url, "username": e.username,
+            "has_password": e.has_password, "has_totp": e.has_totp, "has_notes": e.has_notes,
+        }))
+        .collect()
+}
+
+/// What an agent is told when it did not get what it asked for.
+fn refusal(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<Failure>() {
+        // The text says what to fix in the call.
+        Some(f) if f.kind == FailureKind::BadRequest => f.text.clone(),
+        Some(_) => format!("{}.", clean(&format!("{e:#}"), 240)),
+        None => format!("Vault error: {}", clean(&format!("{e:#}"), 240)),
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    fn listed(name: &str, folder: &str, kind: Kind) -> Listed {
+        Listed { id: name.into(), name: name.into(), folder: folder.into(), kind, url: "https://a.test".into(), username: "u".into(), has_password: true, has_totp: false, has_notes: false }
+    }
+
+    #[test]
+    fn find_filters_by_kind_folder_and_text() {
+        let all = || vec![listed("GitHub", "Work", Kind::Login), listed("Plan", "work", Kind::Note), listed("Mail", "Home", Kind::Login)];
+        let names = |args: Value| matching(all(), &args).iter().map(|e| e["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(json!({})), ["GitHub", "Plan", "Mail"]);
+        assert_eq!(names(json!({ "folder": "WORK" })), ["GitHub", "Plan"]);
+        assert_eq!(names(json!({ "kind": "note" })), ["Plan"]);
+        assert_eq!(names(json!({ "query": "github" })), ["GitHub"]);
+        assert_eq!(names(json!({ "offset": 1, "limit": 1 })), ["Plan"]);
+        assert_eq!(matching(all(), &json!({ "kind": "note" }))[0]["kind"], "note");
+    }
+}
+
 fn text_result(text: String, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
@@ -152,7 +163,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_secret",
-            "description": "Get one secret value of an entry. The user must confirm with their fingerprint on the Mac each time; without it nothing is returned. Say why you need it in 'reason': the user sees it in the prompt.",
+            "description": "Get one secret value of an entry. The user confirms with their fingerprint; depending on their protection mode, a secret they confirmed for this program earlier may come without a new question. Without a confirmation nothing is returned. Say why you need it in 'reason': the user sees it in the prompt and in the access log.",
             "inputSchema": { "type": "object", "required": ["id", "field", "reason"], "properties": {
                 "id": { "type": "string", "description": "Entry id from find_entries" },
                 "field": { "type": "string", "enum": ["password", "totp_code", "totp_secret", "notes"] },
@@ -164,83 +175,31 @@ fn tools() -> Value {
 
 impl Server {
     pub fn new(vault: Vault) -> Self {
-        Server { vault, client: "an agent".into(), guard: Guard { denials: 0, locked_until: None, last_prompt: None } }
+        Server { vault, client: "an agent".into(), agent: None }
     }
 
-    fn audit(&self, tool: &str, id: &str, field: &str, result: &str, reason: &str) {
-        let line = json!({ "ts_us": now_us(), "client": self.client, "tool": tool, "id": id, "field": field, "result": result, "reason": reason });
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(self.vault.dir().join("audit.log")) {
-            let _ = writeln!(f, "{line}");
+    /// Does `work` with the vault open. A closed vault makes the agent process show the password
+    /// dialog; how often that happens is up to the protection mode.
+    fn with_vault<T>(&mut self, mut work: impl FnMut(&mut Client, &str) -> Result<T>) -> Result<T> {
+        let mut agent = match self.agent.take() {
+            Some(a) => a,
+            None => Client::connect(&self.vault)?,
+        };
+        let client = self.client.as_str();
+        let r = agent.with(|a| {
+            a.unlock(Asker::Agent).context("The vault was not opened")?;
+            work(a, client)
+        });
+        // After a refusal the connection is fine. After anything else the next call starts afresh.
+        if r.as_ref().err().is_none_or(|e| Failure::kind_of(e).is_some()) {
+            self.agent = Some(agent);
         }
+        r
     }
 
-    /// Opens a locked key file once per session: the user types the KeyBook password into a
-    /// system dialog. A cancel or three wrong passwords count as a refusal, so an agent cannot keep
-    /// the dialog coming back. Some(result) is the answer to give the agent instead of the tool.
-    fn open_vault(&mut self) -> Result<Option<Value>> {
-        if !self.vault.needs_password()? {
-            return Ok(None);
-        }
-        let now = Instant::now();
-        if let Some(until) = self.guard.locked_until {
-            if now < until {
-                self.audit("unlock", "", "", "locked", "");
-                return Ok(Some(text_result("Too many refused requests. The vault stays closed for a few minutes.".into(), true)));
-            }
-            self.guard.locked_until = None;
-            self.guard.denials = 0;
-        }
-        if self.guard.last_prompt.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
-            return Ok(Some(text_result("Wait a moment before asking again.".into(), true)));
-        }
-        self.guard.last_prompt = Some(now);
-        match crate::prompt::unlock(&self.vault, crate::prompt::Reason::Agent) {
-            Ok(()) => {
-                self.audit("unlock", "", "", "granted", "");
-                Ok(None)
-            }
-            Err(e) => {
-                self.audit("unlock", "", "", "denied", "");
-                self.guard.denials += 1;
-                if self.guard.denials >= MAX_DENIALS {
-                    self.guard.locked_until = Some(Instant::now() + LOCKOUT);
-                }
-                Ok(Some(text_result(format!("The vault is locked with a password and was not opened: {}.", clean(&e.to_string(), 120)), true)))
-            }
-        }
-    }
-
-    fn find(&self, args: &Value) -> Result<Value> {
-        let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
-        let folder = args.get("folder").and_then(Value::as_str).map(str::to_lowercase);
-        let kind = args.get("kind").and_then(Value::as_str);
-        let (offset, limit) = window(args);
-        let rows: Vec<Value> = self
-            .vault
-            .list()?
-            .into_iter()
-            .filter(|e| match kind { Some("login") => e.kind == Kind::Login, Some("note") => e.kind == Kind::Note, _ => true })
-            .filter(|e| folder.as_ref().is_none_or(|f| e.folder.to_lowercase() == *f))
-            .map(|mut e| {
-                // The url leaves the server without its private parts, and queries match only what is shown.
-                if let Some(u) = crate::privacy::public_url(&e.url) {
-                    e.url = u;
-                }
-                e
-            })
-            .filter(|e| q.is_empty() || format!("{} {} {} {}", e.name, e.url, e.username, e.folder).to_lowercase().contains(&q))
-            .skip(offset)
-            .take(limit)
-            .map(|e| json!({
-                "id": e.id, "name": e.name, "folder": e.folder,
-                "kind": if e.kind == Kind::Note { "note" } else { "login" },
-                "url": e.url, "username": e.username,
-                "has_password": !e.password.is_empty(), "has_totp": !e.totp.trim().is_empty(), "has_notes": !e.notes.is_empty(),
-            }))
-            .collect();
-        self.audit("find_entries", "", "", "listed", "");
-        Ok(text_result(serde_json::to_string(&rows)?, false))
+    fn find(&mut self, args: &Value) -> Result<Value> {
+        let all = self.with_vault(|a, client| a.entries(Some(client)))?;
+        Ok(text_result(serde_json::to_string(&matching(all, args))?, false))
     }
 
     /// A new password from the generator. The value goes only to the agent: it is not stored or logged.
@@ -252,86 +211,24 @@ impl Server {
         let algorithm = serde_json::to_value(&recipe)?.get("algorithm").and_then(Value::as_str).unwrap_or("").to_string();
         match generate::generate(&recipe) {
             Ok(g) => {
-                self.audit("generate_password", "", &algorithm, "generated", "");
-                Ok(text_result(json!({ "value": g.value, "bits": g.bits }).to_string(), false))
+                audit::write(self.vault.dir(), Event { client: &self.client, tool: "generate_password", field: &algorithm, result: "generated", ..Default::default() });
+                Ok(text_result(serde_json::to_string(&g)?, false))
             }
             Err(e) => Ok(text_result(clean(&e.to_string(), 200), true)),
         }
     }
 
     fn reveal(&mut self, args: &Value) -> Result<Value> {
-        let id = args.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-        let field = args.get("field").and_then(Value::as_str).unwrap_or("").to_string();
-        let reason = clean(args.get("reason").and_then(Value::as_str).unwrap_or(""), 140);
-        if id.is_empty() || !["password", "totp_code", "totp_secret", "notes"].contains(&field.as_str()) {
-            return Ok(text_result("Give an entry id and a field: password, totp_code, totp_secret or notes.".into(), true));
-        }
-        if reason.trim().is_empty() {
-            return Ok(text_result("Give a short reason: the user sees it in the fingerprint prompt.".into(), true));
-        }
-        let now = Instant::now();
-        if let Some(until) = self.guard.locked_until {
-            if now < until {
-                self.audit("get_secret", &id, &field, "locked", &reason);
-                return Ok(text_result("Too many refused requests. Secret access is paused for a few minutes.".into(), true));
-            }
-            self.guard.locked_until = None;
-            self.guard.denials = 0;
-        }
-        if self.guard.last_prompt.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
-            return Ok(text_result("Wait a moment before asking again.".into(), true));
-        }
-        let entry: Option<Entry> = self.vault.list()?.into_iter().find(|e| e.id == id);
-        let Some(entry) = entry else {
-            return Ok(text_result("No entry with that id. Use find_entries.".into(), true));
-        };
-        let value = match field.as_str() {
-            "password" => entry.password.clone(),
-            "notes" => entry.notes.clone(),
-            "totp_secret" => entry.totp.clone(),
-            _ => String::new(),
-        };
-        if field != "totp_code" && value.is_empty() {
-            return Ok(text_result(format!("This entry has no {field}."), true));
-        }
-        if field == "totp_code" && entry.totp.trim().is_empty() {
-            return Ok(text_result("This entry has no two-factor secret.".into(), true));
-        }
-        let label = match field.as_str() { "totp_code" => "one-time code", "totp_secret" => "one-time secret", f => f };
-        // macOS puts "<program> is trying to" before this text, so it starts with a verb. The name and
-        // the user come from the vault by the id, the program from the system; only the last part is
-        // the agent's own words and it says so.
-        let who = if entry.username.trim().is_empty() { String::new() } else { format!(" ({})", clean(&entry.username, 40)) };
-        let prompt = format!(
-            "reveal the {} of \"{}\"{} to {}. The agent says it is {} and gives this reason: \"{}\"",
-            label, clean(&entry.name, 60), who, parent_program(), clean(&self.client, 40), reason
-        );
-        self.guard.last_prompt = Some(Instant::now());
-        match auth::confirm_fingerprint(&prompt) {
-            Ok(()) => {
-                self.guard.denials = 0;
-                self.audit("get_secret", &id, &field, "granted", &reason);
-                if field == "totp_code" {
-                    match totp::code_now(&entry.totp) {
-                        Ok(c) => Ok(text_result(format!("{} (valid for {} more seconds)", c.code, c.remaining), false)),
-                        Err(_) => Ok(text_result("The stored one-time secret cannot be read.".into(), true)),
-                    }
-                } else {
-                    Ok(text_result(value, false))
-                }
-            }
-            Err(e) => {
-                let kind = match e { AuthError::Unavailable(_) => "unavailable", AuthError::Denied(_) => "denied" };
-                if matches!(e, AuthError::Denied(_)) {
-                    self.guard.denials += 1;
-                    if self.guard.denials >= MAX_DENIALS {
-                        self.guard.locked_until = Some(Instant::now() + LOCKOUT);
-                    }
-                }
-                self.audit("get_secret", &id, &field, kind, &reason);
-                Ok(text_result(format!("Access denied: {e}. No secret was released."), true))
-            }
-        }
+        let arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let (id, field, reason) = (arg("id"), arg("field"), arg("reason"));
+        let r = self.with_vault(|a, client| a.secret(&id, &field, &reason, client).context("No secret was released"))?;
+        Ok(text_result(
+            match r.valid_s {
+                Some(s) => format!("{} (valid for {s} more seconds)", r.value),
+                None => r.value,
+            },
+            false,
+        ))
     }
 
     fn handle(&mut self, req: &Value) -> Option<Value> {
@@ -348,7 +245,7 @@ impl Server {
                     "protocolVersion": proto,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "keybook", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "KeyBook vault. find_entries lists names; get_secret releases a value only after the user confirms with their fingerprint; generate_password makes a new random password, passphrase, PIN or key and stores nothing. When the vault key is in a file locked with a password, the first find_entries or get_secret shows the user a password dialog; wait for it."
+                    "instructions": "KeyBook vault. find_entries lists names; get_secret releases a value the user confirms with their fingerprint (their protection mode says how often they are asked); generate_password makes a new random password, passphrase, PIN or key and stores nothing. A call may wait for the user: a password dialog when the vault is locked, a fingerprint for a secret."
                 }))
             }
             "ping" => Ok(json!({})),
@@ -357,19 +254,12 @@ impl Server {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let r = match name {
-                    "find_entries" | "get_secret" => match self.open_vault() {
-                        Ok(Some(refused)) => Ok(refused),
-                        Err(e) => Err(e),
-                        Ok(None) if name == "find_entries" => self.find(&args),
-                        Ok(None) => self.reveal(&args),
-                    },
+                    "find_entries" => self.find(&args),
+                    "get_secret" => self.reveal(&args),
                     "generate_password" => self.generate(&args),
                     _ => return id.map(|i| json!({ "jsonrpc": "2.0", "id": i, "error": { "code": -32602, "message": "unknown tool" } })),
                 };
-                match r {
-                    Ok(v) => Ok(v),
-                    Err(e) => Ok(text_result(format!("Vault error: {}", clean(&e.to_string(), 200)), true)),
-                }
+                Ok(r.unwrap_or_else(|e| text_result(refusal(&e), true)))
             }
             m if m.starts_with("notifications/") => return None,
             _ => Err((-32601, "method not found".into())),

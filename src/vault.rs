@@ -290,6 +290,14 @@ impl Vault {
         Ok(())
     }
 
+    /// Opens the vault with a key somebody already read: the agent gives it to the app and to
+    /// commands. Refuses the key of another vault.
+    pub fn adopt(&self, key: &str) -> Result<()> {
+        let key = self.check_recovery(key)?;
+        *self.cached.lock().map_err(|_| anyhow!("identity cache poisoned"))? = Some(key);
+        Ok(())
+    }
+
     /// The public keys this vault is encrypted to.
     fn recipients(&self) -> Result<Vec<String>> {
         let toml = std::fs::read_to_string(self.config_path()).context("vault file read failed")?;
@@ -428,7 +436,7 @@ impl Vault {
         if publics.is_empty() {
             bail!(NOT_A_BACKUP);
         }
-        let (_, public) = parse_recovery(recovery)?;
+        let (key, public) = parse_recovery(recovery)?;
         if !publics.contains(&public) {
             bail!(NOT_THIS_VAULT);
         }
@@ -439,9 +447,17 @@ impl Vault {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir.join("fnox-config"))?;
         }
         write_private(&self.config_path(), &text).context("vault file write failed")?;
-        self.restore_into(recovery, to, password, key_files).inspect_err(|_| {
+        let r = self.restore_into(recovery, to, password, key_files).inspect_err(|_| {
             let _ = std::fs::remove_file(self.config_path());
-        })
+        })?;
+        self.start_balanced(&key);
+        Ok(r)
+    }
+
+    /// The protection mode of a new vault. The vault is already there and its key must reach the
+    /// user, so a failure here is not an error: without the file the stricter Manual applies.
+    fn start_balanced(&self, key: &str) {
+        let _ = crate::policy::save(&self.dir, key, crate::policy::Policy::BALANCED);
     }
 
     /// A vault was created here (its config exists). Does not read the key, so it never shows a Keychain dialog.
@@ -483,6 +499,7 @@ impl Vault {
             "# KeyBook vault. Values are age-encrypted; the private key lives in the identity store, not here.\ndefault_provider = \"age\"\nif_missing = \"error\"\n\n[providers.age]\ntype = \"age\"\nrecipients = [\"{recipient}\"]\n"
         );
         write_private(&self.config_path(), &toml)?;
+        self.start_balanced(&secret);
         Ok(secret)
     }
 

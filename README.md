@@ -6,16 +6,44 @@
 [![Version](https://img.shields.io/github/v/tag/suenot/keybook-core?label=version&color=b9f34c)](CHANGELOG.md)
 [![Site](https://img.shields.io/badge/site-keybook.marketmaker.cc-black)](https://keybook.marketmaker.cc)
 
-The Rust library and `keybook` command-line tool under [KeyBook](https://keybook.marketmaker.cc), a password and secrets manager for traders: encrypted entries, TOTP codes, importers for browsers and other managers, and an MCP server that releases secrets to agents only after Touch ID. The Mac app is [keybook-app](https://github.com/suenot/keybook-app).
+The Rust library and `keybook` command-line tool under [KeyBook](https://keybook.marketmaker.cc), a password and secrets manager for traders: encrypted entries, TOTP codes, importers for browsers and other managers, and an MCP server that releases secrets to agents only after Touch ID, asked as often as you choose. The Mac app is [keybook-app](https://github.com/suenot/keybook-app).
 
 **[Website](https://keybook.marketmaker.cc)** | **[Mac app](https://github.com/suenot/keybook-app)** | **[Changelog](CHANGELOG.md)** | **[Telegram](https://t.me/suenot)**
 
 ## Design
 
 - Entries (logins and notes) are JSON blobs, age-encrypted and stored by [fnox](https://github.com/jdx/fnox) under keys `KB_<id>`. Nothing readable sits in `fnox.toml`: names, URLs and usernames are encrypted too.
-- The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`) or, if you choose, in the file `~/.config/keybook/identity.age` locked with your password (mode 0600, folder 0700), never inside the vault folder. The file is a standard age file with a passphrase (scrypt, work factor 18), the format `age -p` writes, so `age -d` and `rage -d` open it too. The password needs at least 12 characters. `keybook key-store` shows where the key is; `keybook key-store file` and `keybook key-store keychain` move it (copy, read back and compare, then remove the old copy); `keybook key-password` changes the password. With the key in the file, the CLI asks for the password in the terminal and the MCP server shows a system password dialog once per session. The key file, when present, is what KeyBook uses, so the app, the CLI and the MCP server always agree. A key file that version 0.10.0 left unencrypted (`identity.txt`) still opens; `keybook key-store file` encrypts it and removes the plain copy. `keybook recovery-key` prints the key for an offline backup. `keybook backup` copies the vault file (entries stay encrypted) and `keybook restore` puts the key back from the recovery key; a key already in its place is renamed, never deleted.
+- The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`) or, if you choose, in the file `~/.config/keybook/identity.age` locked with your password (mode 0600, folder 0700), never inside the vault folder. The file is a standard age file with a passphrase (scrypt, work factor 18), the format `age -p` writes, so `age -d` and `rage -d` open it too. The password needs at least 12 characters. `keybook key-store` shows where the key is; `keybook key-store file` and `keybook key-store keychain` move it (copy, read back and compare, then remove the old copy); `keybook key-password` changes the password. With the key in the file, a command asks for the password in the terminal and an agent brings up a system password dialog; how often is up to the [protection mode](#how-often-it-asks). The key file, when present, is what KeyBook uses, so the app, the CLI and the MCP server always agree. A key file that version 0.10.0 left unencrypted (`identity.txt`) still opens; `keybook key-store file` encrypts it and removes the plain copy. `keybook recovery-key` prints the key for an offline backup, after a fingerprint. `keybook backup` copies the vault file (entries stay encrypted) and `keybook restore` puts the key back from the recovery key; a key already in its place is renamed, never deleted.
 - fnox runs isolated (`FNOX_CONFIG_DIR` inside the vault, cleared environment), so the user's own fnox setup is untouched. Values reach fnox through stdin only.
 - Timestamps are integer microseconds (`*_us`).
+
+## How often it asks
+
+You choose the protection mode, in the app's Settings or with `keybook protection`:
+
+| Mode | Password (key in a file) | Fingerprint |
+|---|---|---|
+| `manual` | every agent session and every command | every secret, every time |
+| `balanced` | once in 24 hours | every secret, every time |
+| `auto` | once in 24 hours | once in 24 hours for each secret and each program |
+| `custom` | your own period | your own period |
+
+```sh
+keybook protection                                      # what is set now
+keybook protection auto
+keybook protection custom --password restart --fingerprint 1h   # every, 1h, 8h, 24h, restart
+keybook lock                                            # forget the key and every confirmation now
+```
+
+- A new vault starts in `balanced`. A vault made before version 0.15.0 stays in `manual` until you choose.
+- A period counts from the confirmation and is not extended by use. A restart of the computer ends every period.
+- One secret is one field of one entry: a confirmed password does not open the one-time code next to it.
+- One program is the first real program above the request; shells, interpreters and KeyBook itself are passed over. All sessions of Claude Code are one program, everything you run in your terminal is another. On macOS a program is known by its signature, without one (and on Linux) by its path and hash. When it cannot be told, for example under cron, nothing is remembered.
+- With the key in the Keychain there is no password, so only the fingerprint column counts.
+- Always asks for a fingerprint, in every mode: an export, the recovery key, a mode that asks less.
+- The mode is in `protection.json` in the vault folder, signed with the vault key. A missing or changed file means `manual`. Agents cannot change the mode.
+
+Behind this is one background process per user, `keybook agent` (the idea of ssh-agent). It starts by itself, listens on a unix socket in the vault folder that only you can open (mode 0600), keeps the key and the confirmations in memory only and shows the prompts. Commands and MCP servers get single secrets from it, not the key; the key goes only to KeyBook's own app and to `import`, `export`, `rm`, `scrub-urls` and `recovery-key`. An update of KeyBook replaces it, so the password is asked once more. With nothing to keep it ends after ten minutes.
 
 ## CLI
 
@@ -27,7 +55,9 @@ keybook rm <id>
 keybook scrub-urls [--dry-run]    # move tokens in urls into the notes; prints ids, names, counters
 keybook generate                  # a new password, see "Password generator"
 keybook status
-keybook recovery-key              # the key for a paper copy, keep it offline
+keybook protection [mode]         # how often KeyBook asks, see above
+keybook lock                      # forget the open key and every confirmation
+keybook recovery-key              # the key for a paper copy, keep it offline (Touch ID)
 keybook backup ~/Backups          # copy of the vault, still encrypted, no key inside
 keybook restore                   # key back from the recovery key (forgotten password, new Keychain)
 keybook restore --from <backup>   # new Mac: the vault from a backup copy, then its key
@@ -48,7 +78,7 @@ keybook exec --folder work API_KEY -- make release    # another folder
 eval "$(keybook env CF_API_TOKEN)"                    # into the current shell
 ```
 
-Each run asks for a fingerprint that names the variables and the command, and writes a line to the audit log (`keybook audit`): names and command, never a value. A missing name fails before the prompt and names what is missing. When two entries in the folder share a name, the newer one wins. `keybook env` refuses to print to a terminal, so the values do not land in scrollback by accident. `exec` replaces itself with the command, so its exit code is the command's.
+Each run asks for a fingerprint that names the variables and the command (in `auto`, only for variables this program did not get in the last 24 hours), and writes a line to the audit log (`keybook audit`): names and command, never a value. A missing name fails before the prompt and names what is missing. When two entries in the folder share a name, the newer one wins. `keybook env` refuses to print to a terminal, so the values do not land in scrollback by accident. `exec` replaces itself with the command, so its exit code is the command's.
 
 A script can ask for what it needs only when the caller did not pass it:
 
@@ -99,21 +129,21 @@ claude mcp add --scope user keybook -- ~/.local/bin/keybook mcp
 
 - `find_entries`: names, folders, sites, usernames and which secrets exist. No secret values, no fingerprint. Returns every match; `limit` and `offset` page through them. The url is sent without its private parts: user info, query, fragment, `;` parameters and token-like path segments (a password reset link, a session id, a secret panel path) are cut, and the query matches only what is shown.
 - `keybook scrub-urls` moves those private parts out of the vault's open fields for good: the url keeps the clean part and the full url goes into the entry's notes (`Full URL: ...`), which need the fingerprint. `--dry-run` lists what would change. Running it twice changes nothing.
-- `get_secret` (password, totp_code, totp_secret, notes): the user confirms with **Touch ID** on the Mac every time, the agent's stated reason is shown in the prompt. Biometrics only, no password fallback. No fingerprint, no value.
-- Key in a password-locked file: the first `find_entries` or `get_secret` of a session opens a system password dialog (`osascript` on macOS, `zenity` on Linux). Cancel, five minutes without an answer or three wrong passwords refuse the call; the audit log records an `unlock` event, never the password.
+- `get_secret` (password, totp_code, totp_secret, notes): the user confirms with **Touch ID** on the Mac; the prompt shows the program, the agent's stated reason and, when the answer will be remembered, for how long. In `manual` and `balanced` this happens every time, in `auto` once in 24 hours for each secret and program. Biometrics only, no password fallback. No fingerprint, no value.
+- Key in a password-locked file: a `find_entries` or `get_secret` that finds the vault closed opens a system password dialog (`osascript` on macOS, `zenity` on Linux). Cancel, five minutes without an answer or three wrong passwords refuse the call; the audit log records an `unlock` event, never the password.
 - `generate_password`: a new password, passphrase, PIN, key, RSA key pair or wallet recovery phrase with its strength in bits (arguments as in `keybook generate`). It reads nothing from the vault, so no fingerprint; the audit log records the call, never the value.
-- Three refused requests in a row pause secret access for five minutes; prompts are at least two seconds apart.
-- `keybook audit` shows the access log (`audit.log` in the vault folder: time in µs, client, entry id, field, result, reason; never a value).
+- Three refused requests in a row pause all questions for five minutes, for every program together; prompts are at least two seconds apart.
+- `keybook audit` shows the access log (`audit.log` in the vault folder: time in µs, client, program, entry id, field, result, reason; never a value). A release after a question is `granted`, one without a question is `remembered`.
 
-Limits, plainly: the fingerprint gate protects the MCP interface. It does not make the Mac a sandbox: a program running as you can still ask the Keychain for the vault key, and macOS then asks you to allow it. With the key in a file, macOS does not ask at all, and the file is encrypted with your password: a program that copies it gets nothing without the password, but can try to guess it offline. scrypt makes each guess slow; a long password, not the minimum 12 characters, is what makes guessing hopeless. While the vault is open the key sits in the memory of the KeyBook process, as in any password manager. The test hook `KEYBOOK_TEST_AUTH` exists in debug builds only.
+Limits, plainly: the fingerprint gate protects the MCP interface and the commands. It does not make the Mac a sandbox: a program running as you can still ask the Keychain for the vault key, and macOS then asks you to allow it. It can also start a program you have confirmed and ask through it, so in `auto` malware could read, without a question, the secrets that program got in the last 24 hours; `manual` and `balanced` ask each time. With the key in a file, macOS does not ask at all, and the file is encrypted with your password: a program that copies it gets nothing without the password, but can try to guess it offline. scrypt makes each guess slow; a long password, not the minimum 12 characters, is what makes guessing hopeless. While the vault is open the key sits in the memory of the KeyBook agent process, as in any password manager; `keybook lock` clears it. The test hook `KEYBOOK_TEST_AUTH` exists in debug builds only.
 
 ## Linux
 
-The same CLI and MCP server build on Linux (needs `libdbus-1-dev` and `pkg-config` to compile). The vault key is stored in the Secret Service (GNOME Keyring or KWallet), and the fingerprint gate calls `fprintd-verify`; if either is missing, secrets stay locked. This path is tested in CI but not yet on a real fingerprint reader. The vault lives in `$XDG_DATA_HOME/keybook`.
+The same CLI and MCP server build on Linux (needs `libdbus-1-dev` and `pkg-config` to compile). The vault key is stored in the Secret Service (GNOME Keyring or KWallet), and the fingerprint gate calls `fprintd-verify`; if either is missing, secrets stay locked. Without a reader, commands that need the whole vault take the password instead when the key is in a file. This path is tested in CI but not yet on a real fingerprint reader. The vault lives in `$XDG_DATA_HOME/keybook`.
 
 ## Test
 
-`cargo test`
+`cargo test`: unit tests, and the real agent with its socket in a throwaway vault (a pretended finger and fnox, debug builds only). Your own vault is not touched.
 
 ## License
 

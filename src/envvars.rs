@@ -3,11 +3,21 @@
 //! An entry is a variable when it sits in the chosen folder (`env` by default) and its name is a
 //! shell variable name. The entry name is the variable name, the password is the value.
 
+use crate::audit::clean;
 use crate::Entry;
 use anyhow::{bail, Result};
 
 /// Folder that holds variables unless the caller names another one.
 pub const DEFAULT_FOLDER: &str = "env";
+
+/// One variable to hand out, and the entry it comes from. No Debug: the value must not end up in a
+/// message by accident.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Var {
+    pub id: String,
+    pub name: String,
+    pub value: String,
+}
 
 /// `[A-Za-z_][A-Za-z0-9_]*`: a name every shell accepts.
 pub fn valid_name(s: &str) -> bool {
@@ -18,7 +28,7 @@ pub fn valid_name(s: &str) -> bool {
 /// The variables to hand out, sorted by name. Names given: each must exist in the folder with a
 /// value, else an error that names the missing ones (names are not secret). No names: every entry
 /// of the folder with a valid name and a value. When two entries share a name, the newer one wins.
-pub fn select(entries: &[Entry], folder: &str, names: &[String]) -> Result<Vec<(String, String)>> {
+pub fn select(entries: &[Entry], folder: &str, names: &[String]) -> Result<Vec<Var>> {
     for n in names {
         if !valid_name(n) {
             bail!("{n:?} is not a variable name (letters, digits and _, not starting with a digit)");
@@ -40,7 +50,7 @@ pub fn select(entries: &[Entry], folder: &str, names: &[String]) -> Result<Vec<(
     if found.is_empty() {
         bail!("folder {folder:?} holds no variables");
     }
-    Ok(found.into_iter().map(|(k, e)| (k.to_string(), e.password.clone())).collect())
+    Ok(found.into_iter().map(|(k, e)| Var { id: e.id.clone(), name: k.to_string(), value: e.password.clone() }).collect())
 }
 
 /// Single-quoted for sh, bash and zsh: a quote inside becomes '\''.
@@ -49,40 +59,18 @@ pub fn shell_quote(v: &str) -> String {
 }
 
 /// `export NAME='value'` lines for `eval`.
-pub fn export_lines(vars: &[(String, String)]) -> String {
-    vars.iter().map(|(k, v)| format!("export {k}={}\n", shell_quote(v))).collect()
+pub fn export_lines(vars: &[Var]) -> String {
+    vars.iter().map(|v| format!("export {}={}\n", v.name, shell_quote(&v.value))).collect()
 }
 
 /// Text for the fingerprint prompt. macOS puts "keybook is trying to" before it, so it starts with
 /// a verb. Only names and the command reach it, never a value.
-pub fn prompt_reason(vars: &[(String, String)], to: &str) -> String {
-    let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).take(4).collect();
+pub fn prompt_reason(vars: &[&Var], to: &str) -> String {
+    let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).take(4).collect();
     let more = vars.len().saturating_sub(names.len());
     let list = if more > 0 { format!("{} and {more} more", names.join(", ")) } else { names.join(", ") };
     let what = if vars.len() == 1 { "the secret" } else { "the secrets" };
     format!("give {what} {list} to {}", clean(to, 80))
-}
-
-/// One line in the vault's audit.log, the shape the MCP server writes: variable names and the
-/// command, never a value.
-pub fn audit(dir: &std::path::Path, tool: &str, vars: &[(String, String)], to: &str, result: &str) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
-    let line = serde_json::json!({ "ts_us": crate::model::now_us(), "client": "cli", "tool": tool, "id": "", "field": names.join(","), "result": result, "reason": clean(to, 80) });
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(dir.join("audit.log")) {
-        let _ = writeln!(f, "{line}");
-    }
-}
-
-/// No control or invisible direction characters and no double quotes, so a command name cannot
-/// reshape the prompt.
-fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control() && !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
-        .map(|c| if c == '"' { '\'' } else { c })
-        .take(max)
-        .collect()
 }
 
 #[cfg(test)]
@@ -113,21 +101,22 @@ mod tests {
     #[test]
     fn named_variables_newest_wins_and_folder_counts() {
         let v = select(&vault(), "env", &["API_TOKEN".into()]).unwrap();
-        assert_eq!(v, vec![("API_TOKEN".into(), "new".into())]);
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].id.as_str(), v[0].name.as_str(), v[0].value.as_str()), ("API_TOKEN-2", "API_TOKEN", "new"));
         let w = select(&vault(), "work", &["API_TOKEN".into()]).unwrap();
-        assert_eq!(w[0].1, "elsewhere");
+        assert_eq!(w[0].value, "elsewhere");
     }
 
     #[test]
     fn no_names_means_every_valid_variable_of_the_folder() {
         let v = select(&vault(), "env", &[]).unwrap();
-        let keys: Vec<&str> = v.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = v.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(keys, ["API_TOKEN", "OTHER"]);
     }
 
     #[test]
     fn missing_empty_and_bad_names_fail_without_values() {
-        let err = select(&vault(), "env", &["OTHER".into(), "NOPE".into(), "EMPTY".into()]).unwrap_err().to_string();
+        let err = select(&vault(), "env", &["OTHER".into(), "NOPE".into(), "EMPTY".into()]).err().unwrap().to_string();
         assert!(err.contains("NOPE") && err.contains("EMPTY") && !err.contains("OTHER"));
         assert!(select(&vault(), "env", &["A-B".into()]).is_err());
         assert!(select(&vault(), "none", &[]).is_err());
@@ -136,15 +125,15 @@ mod tests {
     #[test]
     fn quoting_survives_a_real_shell() {
         let tricky = "a'b\"c $HOME `id` \\ \n end";
-        let lines = export_lines(&[("X".into(), tricky.into())]);
+        let lines = export_lines(&[Var { id: String::new(), name: "X".into(), value: tricky.into() }]);
         let out = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{lines}printf %s \"$X\"")).output().unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), tricky);
     }
 
     #[test]
     fn prompt_names_variables_never_values() {
-        let vars: Vec<(String, String)> = (1..=6).map(|i| (format!("V{i}"), format!("secret{i}"))).collect();
-        let p = prompt_reason(&vars, "deploy.sh \"x\"\n");
+        let vars: Vec<Var> = (1..=6).map(|i| Var { id: String::new(), name: format!("V{i}"), value: format!("secret{i}") }).collect();
+        let p = prompt_reason(&vars.iter().collect::<Vec<_>>(), "deploy.sh \"x\"\n");
         assert_eq!(p, "give the secrets V1, V2, V3, V4 and 2 more to deploy.sh 'x'");
         assert!(!p.contains("secret1"));
     }
