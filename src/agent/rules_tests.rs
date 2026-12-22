@@ -441,6 +441,19 @@ fn a_weaker_mode_needs_a_fingerprint() {
 }
 
 #[test]
+fn a_change_of_mode_does_not_make_the_password_last_longer() {
+    let r = rules(Policy::BALANCED);
+    let mut s = session("claude");
+    r.take(&mut s, "a1", "password").unwrap();
+    r.later(23 * HOUR);
+    r.protect(&mut own(), Policy::AUTO, None).unwrap();
+    r.take(&mut s, "a1", "password").unwrap();
+    assert_eq!(r.dialogs(), 1, "the password still counts");
+    r.later(2 * HOUR);
+    assert_eq!(kind(r.secret(&mut s, "a1", "password", "x", "c")), FailureKind::PasswordNeeded, "24 hours from the password, not from the change");
+}
+
+#[test]
 fn a_stricter_mode_asks_nothing_and_counts_at_once() {
     let r = rules(Policy::AUTO);
     let mut s = session("claude");

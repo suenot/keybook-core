@@ -441,7 +441,9 @@ impl<W: World> Rules<W> {
                     s.opened = Some(Opened { epoch: st.epoch, ..o });
                 }
             } else if weaker && st.epoch == epoch && self.world.has_password()? {
-                st.shared = Some(Opened { key, at: now, epoch: st.epoch, typed: true });
+                // A key that is already shared keeps its time: a change of mode is not a password.
+                let at = st.shared.as_ref().map_or(now, |o| o.at);
+                st.shared = Some(Opened { key, at, epoch: st.epoch, typed: true });
             }
         }
         self.world.log(Event { result: "changed", ..e });
