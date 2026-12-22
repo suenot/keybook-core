@@ -3,6 +3,7 @@ use super::rules::{key_text, Done, Rules, Session, World};
 use super::{build_of, hello, socket_in, Answer, Asker, Failure, FailureKind, Hello, Request};
 use crate::audit::{self, Event};
 use crate::auth::{self, AuthError};
+use crate::backup::{self, Change, Settings};
 use crate::model::Entry;
 use crate::policy::{self, Policy};
 use crate::vault::{KeyState, Vault};
@@ -83,6 +84,18 @@ impl World for Live {
         policy::save(&crate::vault::default_dir(), key_text(key), p).map_err(Failure::from)
     }
 
+    fn recovery_fits(&self, text: &str) -> Done<()> {
+        Vault::open_default().recovery_fits(text, None).map_err(|e| Failure::new(FailureKind::KeyWrong, format!("{e:#}")))
+    }
+
+    fn backup_settings(&self, key: &SecretString) -> Settings {
+        backup::settings(&crate::vault::default_dir(), key_text(key))
+    }
+
+    fn change_backup(&self, key: &SecretString, change: &Change) -> Done<()> {
+        backup::change(&Vault::open_default(), key_text(key), change).map_err(Failure::from)
+    }
+
     fn fingerprint(&self, text: &str) -> Result<(), AuthError> {
         auth::confirm_fingerprint(text)
     }
@@ -159,6 +172,17 @@ fn own_program(path: &Path, home: &Path) -> bool {
     path.parent() == Some(home) && path.file_name().is_some_and(|n| n == "keybook" || n == "keybook-app")
 }
 
+/// Makes the backups that are due, beside whatever else the agent does.
+fn copy_soon(key: Option<SecretString>) {
+    if backup::busy() || !backup::due(&Vault::open_default(), key.is_some()) {
+        return;
+    }
+    std::thread::spawn(move || {
+        // How it went is in the log and in the overview.
+        let _ = backup::run(&Vault::open_default(), key.as_ref().map(key_text), false);
+    });
+}
+
 struct Agent {
     rules: Rules<Live>,
     /// The folder the agent was installed to.
@@ -189,12 +213,21 @@ impl Agent {
         match r {
             Request::Hello { .. } => json(Hello { build: self.build.clone(), ..hello() }),
             Request::Status => json(r_.status(s)?),
-            Request::Unlock { password, asker } => json(r_.unlock(s, password.map(SecretString::from), asker)?),
+            Request::Unlock { password, asker } => {
+                r_.unlock(s, password.map(SecretString::from), asker)?;
+                copy_soon(r_.open_key(Some(s)));
+                json(())
+            }
             Request::Entries { client } => json(r_.list(s, client.as_deref())?),
             Request::Secret { id, field, reason, client } => json(r_.secret(s, &id, &field, &reason, &client)?),
             Request::Vars { tool, folder, names, to } => json(r_.vars(s, &tool, &folder, &names, &to)?),
             Request::Key { purpose } => json(key_text(&r_.key(s, purpose)?)),
             Request::Protect { policy, key } => json(r_.protect(s, Policy::new(policy.mode, policy.password, policy.fingerprint), key.as_deref())?),
+            Request::SetBackup { change, recovery, key } => json(r_.set_backup(s, &change, recovery.as_deref(), key.as_deref())?),
+            Request::Backup { all, key } => {
+                let key = r_.backup_key(s, key.as_deref())?;
+                json(backup::run(&Vault::open_default(), key.as_ref().map(key_text), all)?)
+            }
             Request::Lock => {
                 r_.lock();
                 json(())
@@ -279,7 +312,9 @@ pub fn run() -> Result<()> {
         loop {
             std::thread::sleep(TIDY_EVERY);
             let now = policy::uptime_us();
-            if !keeper.rules.tidy() || keeper.connected.load(Ordering::SeqCst) > 0 {
+            copy_soon(keeper.rules.open_key(None));
+            let copying = backup::busy() || backup::folder_waits(&Vault::open_default());
+            if !keeper.rules.tidy() || keeper.connected.load(Ordering::SeqCst) > 0 || copying {
                 busy_at = now;
             }
             // The vault folder is gone, or something took the socket's place: nobody can reach this agent.

@@ -3,6 +3,7 @@
 use super::{Asker, Failure, FailureKind, Listed, Purpose, Released, Status};
 use crate::audit::{clean, Event};
 use crate::auth::AuthError;
+use crate::backup::{Change, Settings};
 use crate::caller::Program;
 use crate::envvars::{self, Var};
 use crate::model::Entry;
@@ -34,6 +35,10 @@ pub trait World: Send + Sync {
     fn entries(&self, key: &SecretString) -> Done<Vec<Entry>>;
     fn policy(&self, key: &SecretString) -> Policy;
     fn save_policy(&self, key: &SecretString, policy: Policy) -> Done<()>;
+    /// `text` is the recovery key of this vault.
+    fn recovery_fits(&self, text: &str) -> Done<()>;
+    fn backup_settings(&self, key: &SecretString) -> Settings;
+    fn change_backup(&self, key: &SecretString, change: &Change) -> Done<()>;
     fn fingerprint(&self, text: &str) -> Result<(), AuthError>;
     /// None when the user cancels.
     fn password_dialog(&self, asker: Asker, again: bool) -> Done<Option<SecretString>>;
@@ -415,10 +420,7 @@ impl<W: World> Rules<W> {
     pub fn protect(&self, s: &mut Session, policy: Policy, key: Option<&str>) -> Done<()> {
         self.own_only(s)?;
         let epoch = self.state().epoch;
-        let key = match key {
-            Some(k) => self.world.check_key(k)?,
-            None => self.held(s).ok_or_else(password_needed)?.0,
-        };
+        let key = self.given_or_held(s, key)?;
         let now = self.world.now();
         let old = self.world.policy(&key);
         let program = clean(&s.program.name, 40);
@@ -448,6 +450,52 @@ impl<W: World> Rules<W> {
         }
         self.world.log(Event { result: "changed", ..e });
         Ok(())
+    }
+
+    /// Switches a target of the automatic backups on or off. The first one needs the recovery key,
+    /// which also proves who asks; every other change needs a fingerprint.
+    pub fn set_backup(&self, s: &mut Session, change: &Change, recovery: Option<&str>, key: Option<&str>) -> Done<()> {
+        self.own_only(s)?;
+        let key = self.given_or_held(s, key)?;
+        if let Some(r) = recovery {
+            self.world.recovery_fits(r)?;
+        } else if change.switches_on() && self.world.backup_settings(&key).is_empty() {
+            return Err(Failure::new(FailureKind::RecoveryNeeded, "a backup opens only with your recovery key; give it to show that you have it"));
+        }
+        let text = change.prompt(&self.world.entries(&key)?).map_err(|e| Failure::new(FailureKind::BadRequest, e.to_string()))?;
+        if recovery.is_none() {
+            let program = clean(&s.program.name, 40);
+            let e = Event { client: "keybook", program: &program, tool: "backup", reason: &text, ..Default::default() };
+            self.present(s, e, &text, true, true)?;
+        }
+        self.world.change_backup(&key, change)
+    }
+
+    /// The key for the backups a program asks for: its own, or the open one. None while locked.
+    pub fn backup_key(&self, s: &Session, key: Option<&str>) -> Done<Option<SecretString>> {
+        self.own_only(s)?;
+        match self.given_or_held(s, key) {
+            Err(f) if f.kind == FailureKind::PasswordNeeded => Ok(None),
+            r => r.map(Some),
+        }
+    }
+
+    /// The open key for the agent's own work: the one this program opened, or without a program the
+    /// one all of them share.
+    pub fn open_key(&self, s: Option<&Session>) -> Option<SecretString> {
+        if let Some(s) = s {
+            return self.held(s).map(|(k, _)| k);
+        }
+        let now = self.world.now();
+        let st = self.state();
+        st.shared.as_ref().filter(|o| self.world.policy(&o.key).password.holds(o.at, now)).map(|o| o.key.clone())
+    }
+
+    fn given_or_held(&self, s: &Session, key: Option<&str>) -> Done<SecretString> {
+        match key {
+            Some(k) => self.world.check_key(k),
+            None => Ok(self.held(s).ok_or_else(password_needed)?.0),
+        }
     }
 
     /// Forgets the key and every confirmation, for all programs.

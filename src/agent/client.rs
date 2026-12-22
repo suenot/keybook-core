@@ -1,6 +1,7 @@
 //! Talking to the agent: finds the one that serves this vault, replaces one that no longer fits and
 //! starts one when there is none.
 use super::{build_of, daemon, hello, program_file, settled, socket_in, Answer, Asker, Failure, FailureKind, Hello, Listed, Purpose, Released, Request, Status, Var, PROTOCOL};
+use crate::backup::Change;
 use crate::policy::Policy;
 use crate::vault::Vault;
 use crate::{caller, prompt};
@@ -270,6 +271,23 @@ impl Client {
 
     pub fn protect_here(&mut self, policy: Policy) -> Result<()> {
         self.or_password(|c| c.protect(policy, None))
+    }
+
+    /// Switches a target of the automatic backups on or off; a new one gets its first copy now.
+    /// `key`: the vault key, when this program already has it open.
+    pub fn set_backup(&mut self, change: &Change, recovery: Option<&str>, key: Option<&SecretString>) -> Result<()> {
+        let key = key.map(|k| k.expose_secret().to_string());
+        self.call(&Request::SetBackup { change: change.clone(), recovery: recovery.map(str::to_string), key }, None)
+    }
+
+    pub fn set_backup_here(&mut self, change: &Change, recovery: Option<&str>) -> Result<()> {
+        self.or_password(|c| c.set_backup(change, recovery, None))
+    }
+
+    /// Makes the copies that are due and waits for them. `all`: also those that could wait. How it
+    /// went is in `backup::overview`.
+    pub fn backup(&mut self, all: bool, key: Option<&SecretString>) -> Result<()> {
+        self.call(&Request::Backup { all, key: key.map(|k| k.expose_secret().to_string()) }, None)
     }
 
     fn or_password<T>(&mut self, mut work: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {

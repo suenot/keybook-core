@@ -1,6 +1,6 @@
 [package]
 name = "keybook-core"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 
 description = "KeyBook vault core: encrypted entries on top of fnox (age)"
@@ -38,6 +38,7 @@ sha1 = "0.11.0"
 sha2 = "0.11.3"
 sha3 = "0.12"
 thiserror = "2.0.21"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
 
 # Apple system services: Keychain for the key, LocalAuthentication for Touch ID.
 [target.'cfg(target_os = "macos")'.dependencies]

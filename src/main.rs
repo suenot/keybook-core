@@ -1,7 +1,8 @@
 use age::secrecy::ExposeSecret;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use keybook_core::agent::{self, Client, Purpose};
+use keybook_core::agent::{self, Client, Failure, FailureKind, Listed, Purpose};
+use keybook_core::backup::{self, BucketTarget, Change};
 use keybook_core::generate::{self, Recipe};
 use keybook_core::identity::{store_named, IdentityStore};
 use keybook_core::policy::{Mode, Period, Policy};
@@ -33,8 +34,15 @@ enum Cmd {
     RecoveryKey,
     /// Save a copy of the vault file: every entry, still encrypted, without the key. It opens only
     /// with the recovery key, so it can go on any drive or into any cloud folder. A folder gets a
-    /// file named "KeyBook backup <date>.toml".
-    Backup { path: PathBuf },
+    /// file named "KeyBook backup <date>.toml". The commands below are about the copies KeyBook makes
+    /// by itself, into a folder or an S3 bucket.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Backup {
+        #[command(subcommand)]
+        auto: Option<Auto>,
+        #[arg(required = true)]
+        path: Option<PathBuf>,
+    },
     /// Put the vault key back from the recovery key: a new Mac, a wiped Keychain, a deleted key
     /// file or a forgotten password. With --from, first make this the vault from a backup copy
     /// (only where there is no vault yet). The key goes to the key file when one exists, else to
@@ -125,6 +133,42 @@ enum Cmd {
         /// Only show which entries would change; write nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum Auto {
+    /// Show where the automatic copies go and how the last ones went. Asks nothing.
+    Status,
+    /// Copy the vault now to every place that has no copy of its current state.
+    Now,
+    /// Choose where the automatic copies go. A copy is made 10 minutes after the last change, at most
+    /// once an hour, and at least once in 5 days. Every copy stays 31 days, then one for each month.
+    /// The first place asks for the recovery key, the others for a fingerprint, and each gets its
+    /// first copy at once, read back and opened to be sure.
+    #[command(group = clap::ArgGroup::new("place").required(true).args(["folder", "no_folder", "bucket", "no_bucket"]))]
+    Target {
+        /// A folder that is there: an external drive, Dropbox, iCloud Drive.
+        #[arg(long, value_name = "PATH")]
+        folder: Option<PathBuf>,
+        /// Stop the copies to the folder. The copies made so far stay.
+        #[arg(long)]
+        no_folder: bool,
+        /// A bucket of an S3-compatible storage (Cloudflare R2, AWS, Backblaze B2, MinIO):
+        /// https://<storage>/<bucket>
+        #[arg(long, value_name = "URL", requires = "key")]
+        bucket: Option<String>,
+        /// The entry (name or id) with the key of the storage: the access key ID is its username, the
+        /// secret access key its password.
+        #[arg(long, value_name = "ENTRY", requires = "bucket")]
+        key: Option<String>,
+        /// When the two are in entries of their own: --key names the one with the access key ID as its
+        /// password, --secret the one with the secret access key.
+        #[arg(long, value_name = "ENTRY", requires = "bucket")]
+        secret: Option<String>,
+        /// Stop the copies to the bucket. The copies made so far stay.
+        #[arg(long)]
+        no_bucket: bool,
     },
 }
 
@@ -230,6 +274,101 @@ fn describe(p: &Policy) -> String {
     format!("{} (password: {}, fingerprint: {})", p.mode, p.password, p.fingerprint)
 }
 
+/// The id of the entry the user means: an id, or a name only one entry has.
+fn entry_id(all: &[Listed], text: &str) -> Result<String> {
+    if let Some(e) = all.iter().find(|e| e.id == text) {
+        return Ok(e.id.clone());
+    }
+    match all.iter().filter(|e| e.name == text).collect::<Vec<_>>()[..] {
+        [e] => Ok(e.id.clone()),
+        [] => anyhow::bail!("no entry is named \"{text}\""),
+        _ => anyhow::bail!("several entries are named \"{text}\"; give the id, keybook list shows it"),
+    }
+}
+
+fn ago(then_us: i64) -> String {
+    let minutes = (keybook_core::model::now_us() - then_us) / 60_000_000;
+    let (n, unit) = match minutes {
+        ..1 => return "just now".into(),
+        1..60 => (minutes, "minute"),
+        60..1440 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+fn show_backups(vault: &Vault) {
+    let all = backup::overview(vault);
+    for (what, r) in all.targets() {
+        println!("{what}: {}", r.place);
+        match r.last.ok_us {
+            0 => println!("  last copy: none yet"),
+            at => println!("  last copy: {}, {} ({} bytes)", ago(at), r.last.name, r.last.bytes),
+        }
+        if r.waiting {
+            println!("  the vault changed since then");
+        }
+        for text in [&r.last.error, &r.last.warning].into_iter().flatten() {
+            println!("  {text}");
+        }
+        if r.late {
+            println!("  WARNING: no good copy for 7 days");
+        }
+    }
+    if all.targets().next().is_none() {
+        println!("no automatic backups; keybook backup target --help shows how to set them up");
+    }
+}
+
+fn automatic(vault: &Vault, cmd: Auto) -> Result<()> {
+    match cmd {
+        Auto::Status => show_backups(vault),
+        Auto::Now => {
+            let before = backup::overview(vault);
+            Client::connect(vault)?.with(|c| {
+                // The key of the bucket is in the vault; a folder needs nothing.
+                if before.bucket.is_some() {
+                    c.unlock_here()?;
+                }
+                c.backup(true, None)
+            })?;
+            show_backups(vault);
+            if backup::overview(vault).targets().any(|(_, r)| r.last.error.is_some()) {
+                anyhow::bail!("not every copy was made");
+            }
+        }
+        Auto::Target { folder, no_folder, bucket, key, secret, .. } => {
+            let mut c = Client::connect(vault)?;
+            c.with(|c| c.unlock_here())?;
+            let change = if let Some(f) = folder {
+                // The agent runs in another folder, so it gets the whole path.
+                Change::Folder(Some(f.canonicalize().map_err(|_| anyhow::anyhow!("there is no folder {}", f.display()))?))
+            } else if let (Some(address), Some(key)) = (bucket, key) {
+                let all = c.with(|c| c.entries(None))?;
+                let key_id = entry_id(&all, &key)?;
+                let secret = secret.map_or(Ok(key_id.clone()), |s| entry_id(&all, &s))?;
+                Change::Bucket(Some(BucketTarget { address, key_id, secret }))
+            } else if no_folder {
+                Change::Folder(None)
+            } else {
+                Change::Bucket(None)
+            };
+            match c.with(|c| c.set_backup_here(&change, None)) {
+                Err(e) if Failure::kind_of(&e) == Some(FailureKind::RecoveryNeeded) => {
+                    eprintln!("The copies open only with your recovery key. Type it once to show that you have it.");
+                    eprintln!("Keep it outside KeyBook, and for a bucket also the way into the storage account");
+                    eprintln!("(password, 2FA backup codes): without them the copies are of no use when this computer is lost.");
+                    let recovery = prompt::recovery_key()?;
+                    c.with(|c| c.set_backup_here(&change, Some(&recovery)))?;
+                }
+                r => r?,
+            }
+            show_backups(vault);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::Generate { algorithm } = cli.cmd {
@@ -272,6 +411,12 @@ fn main() -> Result<()> {
                     _ if !vault.needs_password()? => println!("entries: {}", vault.list()?.len()),
                     (Some(mut c), Some(_)) => println!("entries: {}", c.entries(None)?.len()),
                     _ => println!("entries: locked"),
+                }
+                let backups = backup::overview(&vault);
+                if backups.targets().any(|(_, r)| r.late) {
+                    println!("backups: no good copy for 7 days, see keybook backup status");
+                } else if backups.targets().next().is_some() {
+                    println!("backups: on");
                 }
             }
         }
@@ -362,7 +507,9 @@ fn main() -> Result<()> {
             let key = Client::connect(&vault)?.with(|c| c.key_here(Purpose::RecoveryKey))?;
             println!("{}", key.expose_secret());
         }
-        Cmd::Backup { path } => {
+        Cmd::Backup { auto: Some(cmd), .. } => automatic(&vault, cmd)?,
+        Cmd::Backup { path, .. } => {
+            let path = path.unwrap_or_default();
             let path = if path.is_dir() { path.join(keybook_core::vault::backup_name_today()) } else { path };
             let n = vault.backup_to(&path)?;
             println!("backup: {} ({n} bytes)", path.display());
