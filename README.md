@@ -47,7 +47,7 @@ Behind this is one background process per user, `keybook agent` (the idea of ssh
 
 ## Backups
 
-KeyBook copies the vault by itself, to a folder (an external drive, Dropbox, iCloud Drive), to a bucket of an S3-compatible storage (Cloudflare R2, AWS, Backblaze B2, MinIO), or to both. Set it up here:
+KeyBook copies the vault by itself, to a folder (an external drive, Dropbox, iCloud Drive), to a bucket of an S3-compatible storage (Cloudflare R2, AWS, Backblaze B2, MinIO), or to both. Turn it on in the app under Settings, Backup, or here:
 
 ```sh
 keybook backup target --folder ~/Dropbox/KeyBook
