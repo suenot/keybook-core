@@ -14,6 +14,7 @@ struct Fake {
     /// None: the key is in the Keychain.
     password: Option<&'static str>,
     policy: Mutex<Policy>,
+    backups: Mutex<Settings>,
     prompts: Mutex<Vec<String>>,
     /// Answers for the next fingerprint prompts; a yes when it runs out.
     fingers: Mutex<VecDeque<Result<(), AuthError>>>,
@@ -52,6 +53,20 @@ impl World for Fake {
         *self.policy.lock().unwrap() = p;
         Ok(())
     }
+    fn recovery_fits(&self, text: &str) -> Done<()> {
+        if text == KEY { Ok(()) } else { Err(Failure::new(FailureKind::KeyWrong, "another vault")) }
+    }
+    fn backup_settings(&self, _: &SecretString) -> Settings {
+        self.backups.lock().unwrap().clone()
+    }
+    fn change_backup(&self, _: &SecretString, change: &Change) -> Done<()> {
+        let mut b = self.backups.lock().unwrap();
+        match change.clone() {
+            Change::Folder(f) => b.folder = f,
+            Change::Bucket(t) => b.bucket = t,
+        }
+        Ok(())
+    }
     fn fingerprint(&self, text: &str) -> Result<(), AuthError> {
         if self.slow {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -77,6 +92,7 @@ fn rules(policy: Policy) -> Rules<Fake> {
         clock: AtomicU64::new(DAY),
         password: Some(PASSWORD),
         policy: Mutex::new(policy),
+        backups: Default::default(),
         prompts: Default::default(),
         fingers: Default::default(),
         dialogs: AtomicUsize::new(0),
@@ -491,4 +507,69 @@ fn lists_show_no_secrets_and_are_logged_for_agents_only() {
     assert!(l[2].has_totp && l[2].has_notes && !l[0].has_totp);
     r.list(&s, Some("Claude Code")).unwrap();
     assert_eq!(r.last_log(), "claude find_entries  listed");
+}
+
+fn to_folder(path: &str) -> Change {
+    Change::Folder(Some(path.into()))
+}
+
+fn to_bucket(address: &str, id: &str) -> Change {
+    Change::Bucket(Some(crate::backup::BucketTarget { address: address.into(), key_id: id.into(), secret: id.into() }))
+}
+
+#[test]
+fn the_first_backup_target_needs_the_recovery_key_and_the_next_ones_a_fingerprint() {
+    let r = rules(Policy::AUTO);
+    let mut app = own();
+    assert_eq!(kind(r.set_backup(&mut app, &to_folder("/a"), None, None)), FailureKind::PasswordNeeded);
+    r.unlock(&mut app, None, Asker::App).unwrap();
+    assert_eq!(kind(r.set_backup(&mut app, &to_folder("/a"), None, None)), FailureKind::RecoveryNeeded);
+    assert_eq!(kind(r.set_backup(&mut app, &to_folder("/a"), Some("AGE-SECRET-KEY-1OTHER"), None)), FailureKind::KeyWrong);
+    assert!(r.world.backups.lock().unwrap().is_empty());
+    r.set_backup(&mut app, &to_folder("/a"), Some(KEY), None).unwrap();
+    assert_eq!(r.asked(), 0, "the recovery key says enough");
+
+    let bucket = to_bucket("https://s3.example.com/copies", "c3");
+    r.later(3_000_000);
+    r.next_fingers([no()]);
+    assert_eq!(kind(r.set_backup(&mut app, &bucket, None, None)), FailureKind::Refused);
+    assert!(r.world.backups.lock().unwrap().bucket.is_none());
+    r.later(3_000_000);
+    r.set_backup(&mut app, &bucket, None, None).unwrap();
+    let said = r.world.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(said.contains("s3.example.com/copies") && said.contains("Mail"), "{said}");
+    r.later(3_000_000);
+    r.set_backup(&mut app, &Change::Folder(None), None, None).unwrap();
+    assert_eq!(r.asked(), 3, "to switch one off takes a fingerprint too");
+    assert_eq!(kind(r.set_backup(&mut app, &to_bucket("https://s3.example.com/copies", "zz"), None, None)), FailureKind::BadRequest);
+}
+
+#[test]
+fn only_keybook_itself_changes_or_starts_backups() {
+    let r = rules(Policy::AUTO);
+    let mut s = session("claude");
+    r.unlock(&mut s, None, Asker::Agent).unwrap();
+    assert!(r.set_backup(&mut s, &to_folder("/a"), Some(KEY), None).is_err());
+    assert!(r.backup_key(&s, None).is_err());
+    assert!(r.world.backups.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_agents_own_copies_get_the_key_only_while_the_vault_is_open() {
+    let r = rules(Policy::AUTO);
+    assert!(r.open_key(None).is_none());
+    assert!(r.backup_key(&own(), None).unwrap().is_none(), "locked: only the folder gets a copy");
+    assert!(r.backup_key(&own(), Some(KEY)).unwrap().is_some());
+    let mut s = session("claude");
+    r.unlock(&mut s, None, Asker::Agent).unwrap();
+    assert!(r.open_key(None).is_some() && r.open_key(Some(&s)).is_some());
+    r.later(DAY + 1);
+    assert!(r.open_key(None).is_none() && r.open_key(Some(&s)).is_none());
+
+    let r = rules(Policy::MANUAL);
+    r.unlock(&mut s, None, Asker::Agent).unwrap();
+    assert!(r.open_key(None).is_none(), "manual: the key belongs to the session that opened it");
+    assert!(r.open_key(Some(&s)).is_some());
+    r.lock();
+    assert!(r.open_key(Some(&s)).is_none());
 }

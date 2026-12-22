@@ -16,6 +16,7 @@ mod rules;
 pub use client::{lock_running, Client};
 pub use daemon::run;
 
+use crate::backup::Change;
 use crate::envvars::Var;
 use crate::model::{Entry, Kind};
 use crate::policy::Policy;
@@ -90,6 +91,11 @@ enum Request {
     /// Changes the protection mode. The app sends the key it already holds, because in Manual the
     /// agent keeps none.
     Protect { policy: Policy, key: Option<String> },
+    /// Switches a target of the automatic backups on or off. `recovery`: the recovery key, typed by
+    /// the user when the first one is switched on. `key`: as in Protect.
+    SetBackup { change: Change, recovery: Option<String>, key: Option<String> },
+    /// Makes the copies that are due. `all`: also those that could wait.
+    Backup { all: bool, key: Option<String> },
     Lock,
     Quit,
 }
@@ -174,6 +180,8 @@ pub enum FailureKind {
     KeyWrong,
     /// The request itself is wrong: no such entry, no such field.
     BadRequest,
+    /// The first backup target needs the recovery key: without it no copy is of any use.
+    RecoveryNeeded,
     /// The program that asks is older than the agent.
     Outdated,
     Other,

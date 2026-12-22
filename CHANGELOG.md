@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-22
+
+### Added
+- Automatic backups. KeyBook copies the vault file, encrypted as it is and without the key, to a folder, to a bucket of an S3-compatible storage (Cloudflare R2, AWS, Backblaze B2, MinIO), or to both: 10 minutes after the last change, at most once an hour, and once in 5 days even without changes. Every copy stays 31 days, then one for each month.
+- `keybook backup target` chooses the places. The first one asks for the recovery key, because a copy opens only with it; the first copy is read back, decrypted and counted. `keybook backup status` shows the last copies and what went wrong, `keybook backup now` does not wait.
+- `keybook status` says when there has been no good copy for 7 days.
+- The access log records every automatic copy and every change of the places.
+- Library: modules `backup` and `s3`; `Client::{set_backup, set_backup_here, backup}`.
+
 ## [0.15.0] - 2026-12-22
 
 ### Added

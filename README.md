@@ -13,7 +13,7 @@ The Rust library and `keybook` command-line tool under [KeyBook](https://keybook
 ## Design
 
 - Entries (logins and notes) are JSON blobs, age-encrypted and stored by [fnox](https://github.com/jdx/fnox) under keys `KB_<id>`. Nothing readable sits in `fnox.toml`: names, URLs and usernames are encrypted too.
-- The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`) or, if you choose, in the file `~/.config/keybook/identity.age` locked with your password (mode 0600, folder 0700), never inside the vault folder. The file is a standard age file with a passphrase (scrypt, work factor 18), the format `age -p` writes, so `age -d` and `rage -d` open it too. The password needs at least 12 characters. `keybook key-store` shows where the key is; `keybook key-store file` and `keybook key-store keychain` move it (copy, read back and compare, then remove the old copy); `keybook key-password` changes the password. With the key in the file, a command asks for the password in the terminal and an agent brings up a system password dialog; how often is up to the [protection mode](#how-often-it-asks). The key file, when present, is what KeyBook uses, so the app, the CLI and the MCP server always agree. A key file that version 0.10.0 left unencrypted (`identity.txt`) still opens; `keybook key-store file` encrypts it and removes the plain copy. `keybook recovery-key` prints the key for an offline backup, after a fingerprint. `keybook backup` copies the vault file (entries stay encrypted) and `keybook restore` puts the key back from the recovery key; a key already in its place is renamed, never deleted.
+- The age private key lives in the macOS Keychain (service `cc.marketmaker.keybook`) or, if you choose, in the file `~/.config/keybook/identity.age` locked with your password (mode 0600, folder 0700), never inside the vault folder. The file is a standard age file with a passphrase (scrypt, work factor 18), the format `age -p` writes, so `age -d` and `rage -d` open it too. The password needs at least 12 characters. `keybook key-store` shows where the key is; `keybook key-store file` and `keybook key-store keychain` move it (copy, read back and compare, then remove the old copy); `keybook key-password` changes the password. With the key in the file, a command asks for the password in the terminal and an agent brings up a system password dialog; how often is up to the [protection mode](#how-often-it-asks). The key file, when present, is what KeyBook uses, so the app, the CLI and the MCP server always agree. A key file that version 0.10.0 left unencrypted (`identity.txt`) still opens; `keybook key-store file` encrypts it and removes the plain copy. `keybook recovery-key` prints the key for an offline backup, after a fingerprint. `keybook backup` copies the vault file (entries stay encrypted), by hand or [by itself](#backups), and `keybook restore` puts the key back from the recovery key; a key already in its place is renamed, never deleted.
 - fnox runs isolated (`FNOX_CONFIG_DIR` inside the vault, cleared environment), so the user's own fnox setup is untouched. Values reach fnox through stdin only.
 - Timestamps are integer microseconds (`*_us`).
 
@@ -40,10 +40,32 @@ keybook lock                                            # forget the key and eve
 - One secret is one field of one entry: a confirmed password does not open the one-time code next to it.
 - One program is the first real program above the request; shells, interpreters and KeyBook itself are passed over. All sessions of Claude Code are one program, everything you run in your terminal is another. On macOS a program is known by its signature, without one (and on Linux) by its path and hash. When it cannot be told, for example under cron, nothing is remembered.
 - With the key in the Keychain there is no password, so only the fingerprint column counts.
-- Always asks for a fingerprint, in every mode: an export, the recovery key, a mode that asks less.
+- Always asks for a fingerprint, in every mode: an export, the recovery key, a mode that asks less, another place for the backups.
 - The mode is in `protection.json` in the vault folder, signed with the vault key. A missing or changed file means `manual`. Agents cannot change the mode.
 
 Behind this is one background process per user, `keybook agent` (the idea of ssh-agent). It starts by itself, listens on a unix socket in the vault folder that only you can open (mode 0600), keeps the key and the confirmations in memory only and shows the prompts. Commands and MCP servers get single secrets from it, not the key; the key goes only to KeyBook's own app and to `import`, `export`, `rm`, `scrub-urls` and `recovery-key`. An update of KeyBook replaces it, so the password is asked once more. With nothing to keep it ends after ten minutes.
+
+## Backups
+
+KeyBook copies the vault by itself, to a folder (an external drive, Dropbox, iCloud Drive), to a bucket of an S3-compatible storage (Cloudflare R2, AWS, Backblaze B2, MinIO), or to both. Set it up here:
+
+```sh
+keybook backup target --folder ~/Dropbox/KeyBook
+keybook backup target --bucket https://<account>.r2.cloudflarestorage.com/<bucket> --key "R2 backups"
+keybook backup status                             # where the copies go and how the last ones went
+keybook backup now                                # do not wait
+keybook backup target --no-bucket                 # stop; the copies made so far stay
+```
+
+- A copy is the vault file as it is: every entry encrypted, no key inside. The storage sees only ciphertext. The copies go straight from your computer to the storage, no server of ours is in between.
+- **The copies open only with the recovery key** (`keybook recovery-key`), so the first place asks you to type it once. Keep it outside KeyBook, and for a bucket keep the way into the storage account (password, 2FA backup codes) outside KeyBook too: when this computer is lost, a login that is only in the vault cannot open the storage that holds the vault.
+- When: 10 minutes after the last change, at most once an hour, and once in 5 days even without changes. A failed copy is tried again after 15 minutes. After 7 days without a good copy `keybook status` says so.
+- A copy needs the agent running, and a bucket needs the vault open, because its key is an entry of the vault. While the vault is locked, the copy to the bucket waits for the next time you open it; the copy to the folder does not wait.
+- Names carry the date (`keybook-<vault>-20261222T021530Z.toml`) and nothing is written over. Every copy stays 31 days, then the newest one of each month. Old copies are removed only after a new one has arrived, and the newest is never removed. Files with other names are not touched.
+- The first copy to a place is read back, compared, decrypted and its entries are counted.
+- `--key` names the entry with the key of the storage: the access key ID is its username, the secret access key its password. If the two are entries of their own, add `--secret`. For Cloudflare R2 make an API token with "Object Read & Write" for this one bucket.
+- The settings are in `backup.json` in the vault folder, signed with the vault key: a program that changes the file cannot send copies, or an entry of yours, to a bucket of its own. Agents cannot change them over MCP.
+- To get the vault back: download a copy, then `keybook restore --from <copy>` with the recovery key, or the first screen of the app.
 
 ## CLI
 
@@ -59,6 +81,7 @@ keybook protection [mode]         # how often KeyBook asks, see above
 keybook lock                      # forget the open key and every confirmation
 keybook recovery-key              # the key for a paper copy, keep it offline (Touch ID)
 keybook backup ~/Backups          # copy of the vault, still encrypted, no key inside
+keybook backup status             # the automatic copies, also: now, target; see "Backups"
 keybook restore                   # key back from the recovery key (forgotten password, new Keychain)
 keybook restore --from <backup>   # new Mac: the vault from a backup copy, then its key
 keybook exec CF_API_TOKEN -- wrangler deploy   # run a command with secrets as env vars (Touch ID)
@@ -143,7 +166,7 @@ The same CLI and MCP server build on Linux (needs `libdbus-1-dev` and `pkg-confi
 
 ## Test
 
-`cargo test`: unit tests, and the real agent with its socket in a throwaway vault (a pretended finger and fnox, debug builds only). Your own vault is not touched.
+`cargo test`: unit tests, and the real agent with its socket in a throwaway vault (a pretended finger, fnox and S3 storage, debug builds only). Your own vault is not touched.
 
 ## License
 

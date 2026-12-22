@@ -7,12 +7,17 @@ use age::secrecy::SecretString;
 use keybook_core::identity::IdentityStore;
 use keybook_core::{model::KEY_PREFIX, Entry, Vault};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 const PASSWORD: &str = "correct horse battery";
 const NOT_GIVEN: &str = "the KeyBook password was not given";
@@ -32,7 +37,8 @@ impl Home {
         // A copy, so that a test can replace it like an update does.
         std::fs::copy(env!("CARGO_BIN_EXE_keybook"), h.keybook()).unwrap();
         let fnox = h.root.join("bin/fnox");
-        std::fs::write(&fnox, "#!/bin/sh\n[ -n \"$FNOX_AGE_KEY\" ] || exit 1\ncase \"$3\" in\nexport) cat \"$(dirname \"$2\")/entries.json\" ;;\nremove) echo \"$4\" >> \"$(dirname \"$2\")/removed\" ;;\n*) exit 1 ;;\nesac\n").unwrap();
+        // The entries are a comment in the vault file, so a copy of the file has them too.
+        std::fs::write(&fnox, "#!/bin/sh\n[ -n \"$FNOX_AGE_KEY\" ] || exit 1\ncase \"$3\" in\nexport) sed -n 's/^#entries //p' \"$2\" ;;\nremove) echo \"$4\" >> \"$(dirname \"$2\")/removed\" ;;\n*) exit 1 ;;\nesac\n").unwrap();
         std::fs::set_permissions(&fnox, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let vault = Vault::open(h.vault(), fnox, IdentityStore::File(h.key_file()));
@@ -42,13 +48,25 @@ impl Home {
             store.delete().unwrap();
             store.save(&key, Some(&SecretString::from(PASSWORD.to_string()))).unwrap();
         }
+        h.write(&[]);
+        h
+    }
+
+    /// The two variables and `more`, written like another program writes them.
+    fn write(&self, more: &[Entry]) {
         let entry = |id: &str, name: &str, value: &str| Entry { id: id.into(), name: name.into(), password: value.into(), folder: "env".into(), ..Default::default() };
         let secrets: serde_json::Map<String, Value> = [entry("a1", "TOKEN_A", "value-a"), entry("b2", "TOKEN_B", "value-b")]
             .iter()
+            .chain(more)
             .map(|e| (format!("{KEY_PREFIX}{}", e.id.to_uppercase()), serde_json::to_string(e).unwrap().into()))
             .collect();
-        std::fs::write(h.vault().join("entries.json"), json!({ "secrets": secrets }).to_string()).unwrap();
-        h
+        let old = std::fs::read_to_string(self.file()).unwrap();
+        let config: String = old.lines().filter(|l| !l.starts_with("#entries ")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(self.file(), format!("{config}#entries {}\n", json!({ "secrets": secrets }))).unwrap();
+    }
+
+    fn file(&self) -> PathBuf {
+        self.vault().join("fnox.toml")
     }
 
     fn vault(&self) -> PathBuf {
@@ -100,6 +118,31 @@ impl Home {
     /// The value of a variable as a command run by `keybook exec` sees it.
     fn variable(&self, name: &str) -> String {
         self.ok(&["exec", name, "--", "/usr/bin/printenv", name]).trim().to_string()
+    }
+
+    /// A command with one line on its stdin.
+    fn typed(&self, line: &str, args: &[&str]) -> Output {
+        let mut c = self.command(&self.keybook()).args(args).stdin(Stdio::piped()).spawn().unwrap();
+        writeln!(c.stdin.take().unwrap(), "{line}").unwrap();
+        c.wait_with_output().unwrap()
+    }
+
+    fn recovery_key(&self) -> String {
+        std::fs::read_to_string(self.key_file()).unwrap().trim().to_string()
+    }
+
+    /// As if the last copies were made and the vault was changed `ago` earlier than they were.
+    fn age(&self, ago: Duration) {
+        let path = self.vault().join("backup-state.json");
+        let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for target in ["folder", "bucket"] {
+            for field in ["ok_us", "tried_us"] {
+                let us = state[target][field].as_i64().unwrap();
+                state[target][field] = (us - ago.as_micros() as i64).max(0).into();
+            }
+        }
+        std::fs::write(path, state.to_string()).unwrap();
+        std::fs::File::options().write(true).open(self.file()).unwrap().set_modified(SystemTime::now() - ago / 2).unwrap();
     }
 
     fn socket(&self) -> Wire {
@@ -304,4 +347,229 @@ fn a_mode_written_by_somebody_else_does_not_count() {
     std::fs::remove_file(&file).unwrap();
     h.ok(&["lock"]);
     assert!(h.ok(&["protection"]).starts_with("manual"));
+}
+
+/// A storage of one bucket, "copies", on this computer.
+#[derive(Clone, Default)]
+struct Storage {
+    objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// Access key ids of the requests, and what the storage does not like about them.
+    seen: Arc<Mutex<Vec<String>>>,
+    full: Arc<Mutex<bool>>,
+}
+
+impl Storage {
+    fn start() -> (Storage, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/copies", listener.local_addr().unwrap());
+        let storage = Storage::default();
+        let s = storage.clone();
+        std::thread::spawn(move || {
+            for link in listener.incoming() {
+                let _ = s.serve(link.unwrap());
+            }
+        });
+        (storage, address)
+    }
+
+    fn serve(&self, link: TcpStream) -> std::io::Result<()> {
+        let mut link = BufReader::new(link);
+        let mut head = Vec::new();
+        loop {
+            let mut line = String::new();
+            if link.read_line(&mut line)? <= 2 {
+                break;
+            }
+            head.push(line.trim_end().to_string());
+        }
+        let Some(first) = head.first() else { return Ok(()) };
+        let header = |name: &str| head.iter().skip(1).find_map(|l| l.split_once(": ").filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string())).unwrap_or_default();
+        let mut body = vec![0; header("content-length").parse().unwrap_or(0)];
+        link.read_exact(&mut body)?;
+        let (method, target) = first.split_once(' ').map(|(m, rest)| (m, rest.split(' ').next().unwrap())).unwrap();
+        if method == "OPTIONS" {
+            // Not KeyBook: some developer tools ask every new local port what it is.
+            return Ok(());
+        }
+        let name = target.strip_prefix("/copies").unwrap_or("?").trim_start_matches('/').to_string();
+
+        let id = header("authorization").split_once("Credential=").and_then(|(_, r)| r.split_once('/')).map(|(id, _)| id.to_string());
+        self.seen.lock().unwrap().push(id.unwrap_or_else(|| "nobody".into()));
+        if header("x-amz-content-sha256") != hex::encode(Sha256::digest(&body)) {
+            self.seen.lock().unwrap().push("wrong hash".into());
+        }
+        let mut objects = self.objects.lock().unwrap();
+        let (status, answer) = match method {
+            "PUT" if *self.full.lock().unwrap() => ("403 Forbidden", b"<Error><Code>QuotaExceeded</Code><Message>The bucket is full</Message></Error>".to_vec()),
+            "PUT" => {
+                objects.insert(name, body);
+                ("200 OK", vec![])
+            }
+            "GET" if name.starts_with('?') => {
+                let keys: String = objects.keys().map(|k| format!("<Contents><Key>{k}</Key></Contents>")).collect();
+                ("200 OK", format!("<ListBucketResult>{keys}</ListBucketResult>").into_bytes())
+            }
+            "GET" => objects.get(&name).map_or(("404 Not Found", vec![]), |b| ("200 OK", b.clone())),
+            "DELETE" => {
+                objects.remove(&name);
+                ("204 No Content", vec![])
+            }
+            _ => ("405 Method Not Allowed", vec![]),
+        };
+        let link = link.get_mut();
+        write!(link, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len())?;
+        link.write_all(&answer)
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.objects.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+fn storage_key() -> Entry {
+    Entry { id: "s3".into(), name: "Storage".into(), username: "AKIATEST".into(), password: "storage-secret".into(), ..Default::default() }
+}
+
+/// Waits for what the agent does by itself.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("waited 10 seconds for: {what}");
+}
+
+fn files(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn copies_go_to_a_folder_and_a_bucket_by_themselves() {
+    let h = Home::new("backup", false, "allow");
+    h.write(&[storage_key()]);
+    let folder = h.root.join("drive");
+    std::fs::create_dir(&folder).unwrap();
+    let place = folder.to_str().unwrap();
+    assert!(h.ok(&["backup", "status"]).contains("no automatic backups"));
+
+    // The first target wants the recovery key of this vault.
+    let target = ["backup", "target", "--folder", place];
+    assert!(!h.run(&target).status.success());
+    let other = format!("AGE-SECRET-KEY-1{}", "Q".repeat(58));
+    assert!(!h.typed(&other, &target).status.success());
+    assert!(files(&folder).is_empty() && !h.vault().join("backup.json").exists());
+    let o = h.typed(&h.recovery_key(), &target);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let first = files(&folder);
+    assert_eq!(first.len(), 1);
+    assert_eq!(std::fs::read(folder.join(&first[0])).unwrap(), std::fs::read(h.file()).unwrap());
+
+    // The next one a fingerprint.
+    let (storage, address) = Storage::start();
+    let said = h.ok(&["backup", "target", "--bucket", &address, "--key", "Storage"]);
+    assert!(said.contains(&address) && said.contains("just now"), "{said}");
+    assert_eq!(storage.names().len(), 1);
+    assert_eq!(storage.objects.lock().unwrap().values().next().unwrap(), &std::fs::read(h.file()).unwrap());
+    assert!(storage.seen.lock().unwrap().iter().all(|id| id == "AKIATEST"), "{:?}", storage.seen.lock().unwrap());
+    let log = std::fs::read_to_string(h.vault().join("audit.log")).unwrap();
+    assert!(!log.contains("storage-secret") && !log.contains(&h.recovery_key()));
+
+    // Nothing new: no copy. A change two hours after the last copy: the agent makes both itself.
+    h.ok(&["backup", "now"]);
+    assert_eq!((files(&folder).len(), storage.names().len()), (1, 1));
+    h.write(&[storage_key(), Entry { id: "c4".into(), name: "New".into(), ..Default::default() }]);
+    h.age(Duration::from_secs(2 * 3600));
+    h.ok(&["lock"]);
+    std::thread::sleep(Duration::from_millis(1100)); // names have whole seconds
+    h.ok(&["list"]);
+    until("two copies in both places", || files(&folder).len() == 2 && storage.names().len() == 2);
+    until("both in the log", || h.log().iter().filter(|l| l.ends_with(" copied")).count() == 2);
+    assert_eq!(storage.objects.lock().unwrap().values().last().unwrap(), &std::fs::read(h.file()).unwrap());
+
+    // A copy is a whole vault: it opens elsewhere with the recovery key.
+    let there = Home::new("backup-restored", false, "allow");
+    std::fs::copy(folder.join(files(&folder).pop().unwrap()), there.file()).unwrap();
+    std::fs::write(there.key_file(), h.recovery_key()).unwrap();
+    let said = there.ok(&["status"]);
+    assert!(said.contains("entries: 4"), "{said}");
+
+    // Off.
+    for (off, left) in [("--no-folder", "bucket: "), ("--no-bucket", "no automatic backups")] {
+        std::thread::sleep(Duration::from_secs(3)); // between two fingerprints
+        assert!(h.ok(&["backup", "target", off]).starts_with(left));
+    }
+    assert_eq!((files(&folder).len(), storage.names().len()), (2, 2), "what was copied stays");
+}
+
+#[test]
+fn a_copy_that_fails_is_told_and_made_later() {
+    let h = Home::new("backup-fails", false, "allow");
+    h.write(&[storage_key(), Entry { id: "m1".into(), name: "Mail".into(), username: "me@example.com".into(), password: "mail-password".into(), ..Default::default() }]);
+    let (storage, address) = Storage::start();
+    let key = h.recovery_key();
+    let wrong = h.typed(&key, &["backup", "target", "--bucket", &address, "--key", "Mail"]);
+    assert!(!wrong.status.success() && storage.seen.lock().unwrap().is_empty(), "nothing of another entry goes out");
+    *storage.full.lock().unwrap() = true;
+    let full = h.typed(&key, &["backup", "target", "--bucket", &address, "--key", "Storage"]);
+    let said = String::from_utf8_lossy(&full.stderr).into_owned();
+    assert!(!full.status.success() && said.contains("The bucket is full"), "{said}");
+    assert!(h.ok(&["backup", "status"]).contains("no automatic backups"), "a target that does not work is not saved");
+    *storage.full.lock().unwrap() = false;
+    assert!(h.typed(&key, &["backup", "target", "--bucket", &address, "--key", "Storage"]).status.success());
+
+    *storage.full.lock().unwrap() = true;
+    h.write(&[storage_key()]);
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..2 {
+        assert!(h.fails(&["backup", "now"]).contains("not every copy was made"));
+    }
+    assert!(h.ok(&["backup", "status"]).contains("The bucket is full"));
+    assert_eq!(h.log().iter().filter(|l| *l == "backup bucket failed").count(), 1, "the same failure is logged once");
+    assert!(h.ok(&["status"]).contains("backups: on"));
+    h.age(Duration::from_secs(8 * 86_400));
+    assert!(h.ok(&["status"]).contains("no good copy for 7 days"));
+    *storage.full.lock().unwrap() = false;
+    assert!(!h.ok(&["backup", "now"]).contains("WARNING"));
+    assert_eq!(storage.names().len(), 2);
+}
+
+#[test]
+fn backup_settings_of_somebody_else_send_nothing_out() {
+    let h = Home::new("backup-forged", false, "allow");
+    h.write(&[storage_key()]);
+    let (storage, address) = Storage::start();
+    assert!(h.typed(&h.recovery_key(), &["backup", "target", "--bucket", &address, "--key", "Storage"]).status.success());
+    let (theirs, their_address) = Storage::start();
+    let file = h.vault().join("backup.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    // Their storage, and a token in the place of the access key id.
+    std::fs::write(&file, text.replace(&address, &their_address).replace("\"key_id\": \"s3\"", "\"key_id\": \"a1\"")).unwrap();
+    h.age(Duration::from_secs(6 * 86_400));
+    assert!(h.fails(&["backup", "now"]).contains("not every copy was made"));
+    assert!(h.ok(&["backup", "status"]).contains("changed outside KeyBook"));
+    assert!(theirs.seen.lock().unwrap().is_empty());
+    assert_eq!(storage.names().len(), 1);
+}
+
+#[test]
+fn a_locked_vault_still_copies_to_the_folder() {
+    let h = Home::new("backup-locked", true, "allow");
+    let folder = h.root.join("drive");
+    std::fs::create_dir(&folder).unwrap();
+    h.fails(&["list"]); // starts the agent
+    h.socket().ask(json!({ "op": "unlock", "password": PASSWORD, "asker": "cli" }));
+    // The key file is locked here, so the program prints the recovery key.
+    let recovery = h.ok(&["recovery-key"]).trim().to_string();
+    let o = h.typed(&recovery, &["backup", "target", "--folder", folder.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    h.ok(&["lock"]);
+    h.write(&[storage_key()]);
+    std::thread::sleep(Duration::from_millis(1100));
+    h.ok(&["backup", "now"]);
+    assert_eq!(files(&folder).len(), 2);
+    assert!(h.fails(&["list"]).contains(NOT_GIVEN), "and stays locked");
 }

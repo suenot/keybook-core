@@ -10,6 +10,7 @@
 //! passes: it was the user's own choice once, and the fingerprint on a change does not cover it.
 
 use crate::model::now_us;
+use crate::vault::replace_private;
 use anyhow::{Context, Result};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -191,21 +192,9 @@ pub fn load(dir: &Path, key: &str) -> Policy {
 
 /// Writes the policy, signed with the vault key: next to the file first, then renamed over it.
 pub fn save(dir: &Path, key: &str, policy: Policy) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut s = Stored { v: VERSION, mode: policy.mode, password: policy.password, fingerprint: policy.fingerprint, changed_us: now_us(), mac: String::new() };
     s.mac = hex::encode(s.mac(key).finalize().into_bytes());
-    let part = dir.join(format!("{FILE}.{}-{}.part", std::process::id(), s.changed_us));
-    let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)?;
-        f.write_all(serde_json::to_string_pretty(&s)?.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&part, dir.join(FILE))
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    written.context("the protection mode was not saved")
+    replace_private(&dir.join(FILE), serde_json::to_string_pretty(&s)?.as_bytes()).context("the protection mode was not saved")
 }
 
 /// Microseconds since the computer started, the time it slept included. A laptop closed for the

@@ -108,8 +108,8 @@ fn put_back(kept: &[(PathBuf, PathBuf)]) {
     }
 }
 
-/// A file name for a backup made on `now_us`: "KeyBook backup 2026-12-17.toml".
-pub fn backup_name(now_us: i64) -> String {
+/// Year, month and day of a moment, in UTC.
+pub(crate) fn date_of(now_us: i64) -> (i64, i64, i64) {
     // days since 1970-01-01 to a civil date (H. Hinnant's algorithm)
     let z = now_us.div_euclid(86_400_000_000) + 719_468;
     let era = z.div_euclid(146_097);
@@ -119,7 +119,12 @@ pub fn backup_name(now_us: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// A file name for a backup made on `now_us`: "KeyBook backup 2026-12-17.toml".
+pub fn backup_name(now_us: i64) -> String {
+    let (y, m, d) = date_of(now_us);
     format!("KeyBook backup {y:04}-{m:02}-{d:02}.toml")
 }
 
@@ -262,7 +267,7 @@ impl Vault {
         &self.dir
     }
 
-    fn config_path(&self) -> PathBuf {
+    pub(crate) fn config_path(&self) -> PathBuf {
         self.dir.join("fnox.toml")
     }
 
@@ -299,7 +304,7 @@ impl Vault {
     }
 
     /// The public keys this vault is encrypted to.
-    fn recipients(&self) -> Result<Vec<String>> {
+    pub(crate) fn recipients(&self) -> Result<Vec<String>> {
         let toml = std::fs::read_to_string(self.config_path()).context("vault file read failed")?;
         Ok(recipients_in(&toml))
     }
@@ -402,6 +407,19 @@ impl Vault {
     /// opens only with this vault's key (the recovery key), so it can go on any drive or into any
     /// cloud folder. Written next to `to`, then renamed over it. Returns its size in bytes.
     pub fn backup_to(&self, to: &Path) -> Result<u64> {
+        let bytes = self.encrypted()?;
+        if to.canonicalize().ok() == self.config_path().canonicalize().ok() {
+            bail!("pick a place outside the vault folder for the backup");
+        }
+        if to.file_name().is_none() {
+            bail!("the backup needs a file name");
+        }
+        replace_private(to, &bytes).context("backup write failed")?;
+        Ok(bytes.len() as u64)
+    }
+
+    /// The vault file as it is: every entry, encrypted, and not the key.
+    pub(crate) fn encrypted(&self) -> Result<Vec<u8>> {
         if !self.has_config() {
             bail!("there is no vault at {}", self.dir.display());
         }
@@ -409,15 +427,25 @@ impl Vault {
         if recipients_in(&String::from_utf8_lossy(&bytes)).is_empty() {
             bail!("the vault file names no age key; it is not a KeyBook vault");
         }
-        if to.canonicalize().ok() == self.config_path().canonicalize().ok() {
-            bail!("pick a place outside the vault folder for the backup");
-        }
-        let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| anyhow!("the backup needs a file name"))?;
-        let tmp = to.with_file_name(format!(".{name}.part"));
-        let _ = std::fs::remove_file(&tmp);
-        write_private(&tmp, &String::from_utf8_lossy(&bytes)).context("backup write failed")?;
-        std::fs::rename(&tmp, to).context("backup write failed")?;
-        Ok(bytes.len() as u64)
+        Ok(bytes)
+    }
+
+    /// Opens a copy of the vault file in a folder of its own with this vault's key and counts the
+    /// entries: proof that the copy can be restored.
+    pub(crate) fn entries_in(&self, copy: &[u8]) -> Result<usize> {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = [0u8; 8];
+        getrandom::fill(&mut b).map_err(|e| anyhow!("rng: {e}"))?;
+        let dir = std::env::temp_dir().join(format!("keybook-check-{}", hex::encode(b)));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let opened = (|| {
+            let v = Vault::open(dir.clone(), self.fnox_bin.clone(), self.store()?);
+            replace_private(&v.config_path(), copy)?;
+            v.adopt(&self.identity()?)?;
+            Ok(v.list()?.len())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        opened
     }
 
     /// Makes this the vault from a backup copy and puts its key back from the recovery key. Only
@@ -614,6 +642,24 @@ fn finish(out: std::process::Output) -> Result<String> {
     let err = String::from_utf8_lossy(&out.stderr);
     let first: Vec<&str> = err.lines().take(3).collect();
     bail!("fnox failed ({}): {}", out.status, first.join(" | "))
+}
+
+/// Writes a file only this user can read: next to it first, then renamed over it, so nobody ever
+/// sees half of it.
+pub(crate) fn replace_private(to: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let part = to.with_file_name(format!(".{name}.{}-{}.part", std::process::id(), now_us()));
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part)?;
+        f.write_all(body)?;
+        f.sync_all()?;
+        std::fs::rename(&part, to)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
 }
 
 fn write_private(p: &Path, body: &str) -> Result<()> {
