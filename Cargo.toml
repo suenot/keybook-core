@@ -1,6 +1,6 @@
 [package]
 name = "keybook-core"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 
 description = "KeyBook vault core: encrypted entries on top of fnox (age)"
@@ -42,6 +42,7 @@ thiserror = "2.0.21"
 # Apple system services: Keychain for the key, LocalAuthentication for Touch ID.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
+core-foundation = "0.10"
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-local-authentication = { version = "0.3.2", features = ["block2"] }

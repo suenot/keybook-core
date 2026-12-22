@@ -1,7 +1,10 @@
+use age::secrecy::ExposeSecret;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use keybook_core::agent::{self, Client, Purpose};
 use keybook_core::generate::{self, Recipe};
 use keybook_core::identity::{store_named, IdentityStore};
+use keybook_core::policy::{Mode, Period, Policy};
 use keybook_core::prompt::{self, Reason};
 use keybook_core::{lastpass, seed, Vault};
 use std::path::PathBuf;
@@ -25,7 +28,8 @@ enum Cmd {
     ImportAuthenticator { path: PathBuf },
     /// List entries as id, kind, folder, name (no secrets).
     List,
-    /// Print the vault private key (recovery key). Run it yourself in a terminal; store the output offline.
+    /// Print the vault private key (recovery key). Needs a fingerprint. Run it yourself in a terminal;
+    /// store the output offline.
     RecoveryKey,
     /// Save a copy of the vault file: every entry, still encrypted, without the key. It opens only
     /// with the recovery key, so it can go on any drive or into any cloud folder. A folder gets a
@@ -44,7 +48,8 @@ enum Cmd {
     },
     /// Show where the vault key is kept (keychain, or file and its path). With an argument, move it
     /// there: `file` keeps it in ~/.config/keybook/identity.age, locked with a password you choose
-    /// (no Keychain prompts; KeyBook asks for the password once per run), `keychain` puts it back.
+    /// (no Keychain prompts; how often KeyBook asks for the password is set by keybook protection),
+    /// `keychain` puts it back.
     KeyStore {
         #[arg(value_parser = ["keychain", "file"])]
         to: Option<String>,
@@ -55,11 +60,35 @@ enum Cmd {
     Import { path: std::path::PathBuf },
     /// Export the vault as plaintext (csv, bitwarden-csv, json, otpauth). Needs a fingerprint.
     Export { format: String, path: std::path::PathBuf },
-    /// Run the MCP server on stdio for agents (Claude Code and others). Secrets need a fingerprint.
+    /// Show how often KeyBook asks for the password and the fingerprint, or change it.
+    /// manual: the password in every session and command, the fingerprint for every secret.
+    /// balanced: the password once in 24 hours, the fingerprint for every secret.
+    /// auto: the password once in 24 hours, the fingerprint once in 24 hours for each secret and program.
+    /// custom: your own periods. A restart of the computer always ends them. A mode that asks less
+    /// needs a fingerprint.
+    #[command(verbatim_doc_comment)]
+    Protection {
+        /// manual, balanced, auto or custom
+        mode: Option<Mode>,
+        /// custom: how long a password lasts: every, 1h, 8h, 24h or restart
+        #[arg(long, value_name = "PERIOD")]
+        password: Option<Period>,
+        /// custom: how long a fingerprint lasts for one secret and one program
+        #[arg(long, value_name = "PERIOD")]
+        fingerprint: Option<Period>,
+    },
+    /// Lock KeyBook now: forget the open vault key and every confirmation, for all programs.
+    Lock,
+    /// The background process that keeps the vault open between programs. KeyBook starts it itself.
+    #[command(hide = true)]
+    Agent,
+    /// Run the MCP server on stdio for agents (Claude Code and others). Secrets need a fingerprint, as
+    /// often as the protection mode says.
     Mcp,
     /// Run a command with vault entries as environment variables: the entry name is the variable,
     /// the password is its value. Entries of the folder "env" unless --folder names another; no
-    /// names means every variable of the folder. Needs a fingerprint, prints nothing.
+    /// names means every variable of the folder. Needs a fingerprint (the protection mode says how
+    /// often), prints nothing.
     /// Example: keybook exec CF_API_TOKEN -- wrangler deploy
     Exec {
         #[arg(long, default_value = keybook_core::envvars::DEFAULT_FOLDER)]
@@ -78,7 +107,8 @@ enum Cmd {
         /// Variable names (entry names).
         names: Vec<String>,
     },
-    /// Show the access log of the MCP server (no secret values are ever logged).
+    /// Show the access log: who got which secret, after a question ("granted") or without one
+    /// ("remembered"), and what was refused. Secret values are never logged.
     Audit,
     /// Make a new password with the OS secure random generator. Prints only the value on stdout,
     /// its strength in bits on stderr. An RSA key pair prints the private key, then the public key.
@@ -189,11 +219,15 @@ impl From<Gen> for Recipe {
     }
 }
 
-/// Asks for the fingerprint to hand out variables and writes the answer to the audit log.
-fn grant(vault: &Vault, tool: &str, vars: &[(String, String)], to: &str) -> Result<()> {
-    let r = keybook_core::auth::confirm_fingerprint(&keybook_core::envvars::prompt_reason(vars, to));
-    keybook_core::envvars::audit(vault.dir(), tool, vars, to, if r.is_ok() { "granted" } else { "denied" });
-    r.map_err(|e| anyhow::anyhow!("{e}"))
+/// Opens the whole vault for a command that reads or changes all of it. The key comes from the
+/// agent process, after the password (when the vault is closed) and a fingerprint.
+fn open(vault: &Vault, purpose: Purpose) -> Result<()> {
+    let key = Client::connect(vault)?.with(|c| c.key_here(purpose))?;
+    vault.adopt(key.expose_secret())
+}
+
+fn describe(p: &Policy) -> String {
+    format!("{} (password: {}, fingerprint: {})", p.mode, p.password, p.fingerprint)
 }
 
 fn main() -> Result<()> {
@@ -211,17 +245,10 @@ fn main() -> Result<()> {
         anyhow::bail!("keybook env prints secrets, so it does not print to a terminal. Use eval \"$(keybook env NAME...)\" or keybook exec NAME... -- command");
     }
     let vault = Vault::open_default();
-    // Commands that read the key open a locked key file first: the password is asked once, here.
-    let needs_key = matches!(
-        cli.cmd,
-        Cmd::ImportLastpass { .. } | Cmd::ImportAuthenticator { .. } | Cmd::List | Cmd::Import { .. } | Cmd::Export { .. } | Cmd::RecoveryKey | Cmd::Rm { .. } | Cmd::ScrubUrls { .. } | Cmd::Exec { .. } | Cmd::Env { .. }
-    );
-    if needs_key {
-        prompt::unlock(&vault, Reason::Cli)?;
-    }
     match cli.cmd {
         Cmd::Init => {
             let recovery = vault.init()?;
+            let _ = agent::lock_running(&vault);
             println!("Vault created at {}", vault.dir().display());
             println!("Recovery key (store it offline, it is shown only now):\n{recovery}");
         }
@@ -235,31 +262,44 @@ fn main() -> Result<()> {
             }
             println!("initialized: {}", vault.is_initialized());
             if vault.is_initialized() {
-                if vault.needs_password()? {
-                    println!("entries: locked");
-                } else {
-                    println!("entries: {}", vault.list()?.len());
+                // Looks only: starts no agent and asks nothing.
+                let mut agent = Client::running(&vault);
+                let state = agent.as_mut().and_then(|c| c.status().ok()).filter(|s| s.open);
+                if let Some(p) = state.as_ref().and_then(|s| s.policy) {
+                    println!("protection: {}", describe(&p));
+                }
+                match (agent, state) {
+                    _ if !vault.needs_password()? => println!("entries: {}", vault.list()?.len()),
+                    (Some(mut c), Some(_)) => println!("entries: {}", c.entries(None)?.len()),
+                    _ => println!("entries: locked"),
                 }
             }
         }
         Cmd::ImportLastpass { path } => {
+            open(&vault, Purpose::Import)?;
             let (entries, stats) = lastpass::parse(&path)?;
             vault.put_many(&entries)?;
             println!("rows: {}\nimported: {}\nduplicates: {}\nskipped_empty: {}", stats.rows, stats.imported, stats.duplicates, stats.skipped_empty);
             println!("entries in vault: {}", vault.list()?.len());
         }
         Cmd::ImportAuthenticator { path } => {
+            open(&vault, Purpose::Import)?;
             let (p, m) = vault.import_authenticator(&path)?;
             println!("lines: {}\nparsed: {}\ninvalid: {}\nduplicates: {}", p.lines, p.parsed, p.invalid, p.duplicates);
             println!("merged_into_existing_logins: {}\nadded_to_2fa_folder: {}\nalready_present: {}", m.merged, m.added, m.already_present);
             println!("entries with 2fa in vault: {}", vault.list()?.iter().filter(|e| !e.totp.trim().is_empty()).count());
         }
         Cmd::List => {
-            for e in vault.list()? {
+            let all = Client::connect(&vault)?.with(|c| {
+                c.unlock_here()?;
+                c.entries(None)
+            })?;
+            for e in all {
                 println!("{}\t{:?}\t{}\t{}", e.id, e.kind, e.folder, e.name);
             }
         }
         Cmd::Import { path } => {
+            open(&vault, Purpose::Import)?;
             let r = keybook_core::import::import_file(&vault, &path)?;
             println!("source: {}", r.source);
             println!("rows: {}", r.rows);
@@ -270,29 +310,58 @@ fn main() -> Result<()> {
             println!("skipped: {}", r.skipped);
         }
         Cmd::Export { format, path } => {
-            keybook_core::auth::confirm_fingerprint("export every password in plain text").map_err(|e| anyhow::anyhow!("{e}"))?;
+            open(&vault, Purpose::Export)?;
             let n = keybook_core::export::write_file(&vault.list()?, &format, &path)?;
             println!("exported: {n}");
             println!("warning: the file is plain text. Delete it when you are done.");
         }
+        Cmd::Protection { mode, password, fingerprint } => {
+            let custom = password.is_some() || fingerprint.is_some();
+            if custom && mode.is_some_and(|m| m != Mode::Custom) {
+                anyhow::bail!("--password and --fingerprint go with the custom mode");
+            }
+            let mut c = Client::connect(&vault)?;
+            let now = c.with(|c| {
+                c.unlock_here()?;
+                let now = c.status()?.policy.unwrap_or(Policy::MANUAL);
+                let Some(mode) = mode.or(custom.then_some(Mode::Custom)) else { return Ok(now) };
+                // A period that is not given stays as it is.
+                let next = Policy::new(mode, password.unwrap_or(now.password), fingerprint.unwrap_or(now.fingerprint));
+                c.protect_here(next)?;
+                Ok(next)
+            })?;
+            println!("{}", describe(&now));
+        }
+        Cmd::Lock => {
+            let open = agent::lock_running(&vault)?;
+            println!("{}", if open { "KeyBook is locked" } else { "KeyBook was not open" });
+        }
+        Cmd::Agent => agent::run()?,
         Cmd::Mcp => keybook_core::mcp::Server::new(vault).serve()?,
         Cmd::Exec { folder, names, command } => {
             use std::os::unix::process::CommandExt;
-            let vars = keybook_core::envvars::select(&vault.list()?, &folder, &names)?;
-            grant(&vault, "exec", &vars, &command.join(" "))?;
-            let err = std::process::Command::new(&command[0]).args(&command[1..]).envs(vars.iter().map(|(k, v)| (k, v))).exec();
+            let vars = Client::connect(&vault)?.with(|c| {
+                c.unlock_here()?;
+                c.vars("exec", &folder, &names, &command.join(" "))
+            })?;
+            let err = std::process::Command::new(&command[0]).args(&command[1..]).envs(vars.iter().map(|v| (&v.name, &v.value))).exec();
             anyhow::bail!("cannot run {}: {err}", command[0]);
         }
         Cmd::Env { folder, names } => {
-            let vars = keybook_core::envvars::select(&vault.list()?, &folder, &names)?;
-            grant(&vault, "env", &vars, "the shell that ran keybook env")?;
+            let vars = Client::connect(&vault)?.with(|c| {
+                c.unlock_here()?;
+                c.vars("env", &folder, &names, "the shell that ran keybook env")
+            })?;
             print!("{}", keybook_core::envvars::export_lines(&vars));
         }
         Cmd::Audit => {
             let p = vault.dir().join("audit.log");
             print!("{}", std::fs::read_to_string(p).unwrap_or_default());
         }
-        Cmd::RecoveryKey => println!("{}", vault.recovery_key()?),
+        Cmd::RecoveryKey => {
+            let key = Client::connect(&vault)?.with(|c| c.key_here(Purpose::RecoveryKey))?;
+            println!("{}", key.expose_secret());
+        }
         Cmd::Backup { path } => {
             let path = if path.is_dir() { path.join(keybook_core::vault::backup_name_today()) } else { path };
             let n = vault.backup_to(&path)?;
@@ -315,6 +384,7 @@ fn main() -> Result<()> {
                 Some(b) => vault.restore_from(&b, &key, to, password)?,
                 None => vault.restore_key(&key, to, password)?,
             };
+            let _ = agent::lock_running(&vault);
             match r.store.path {
                 Some(p) => println!("key: file {p}, locked with a password"),
                 None => println!("key: keychain"),
@@ -341,7 +411,9 @@ fn main() -> Result<()> {
                             IdentityStore::File(_) => Some(prompt::new_password()?),
                             IdentityStore::Keychain => None,
                         };
-                        vault.move_key(to, password)?
+                        let moved = vault.move_key(to, password)?;
+                        let _ = agent::lock_running(&vault);
+                        moved
                     }
                 }
             };
@@ -359,11 +431,16 @@ fn main() -> Result<()> {
             vault.unlock_with(current.clone())?;
             let next = prompt::new_password()?;
             vault.change_password(current, next)?;
+            let _ = agent::lock_running(&vault);
             println!("password changed");
         }
         Cmd::Generate { .. } => unreachable!("handled before the vault is opened"),
-        Cmd::Rm { id } => vault.delete(&id)?,
+        Cmd::Rm { id } => {
+            open(&vault, Purpose::Remove)?;
+            vault.delete(&id)?;
+        }
         Cmd::ScrubUrls { dry_run } => {
+            open(&vault, Purpose::ScrubUrls)?;
             let all = vault.list()?;
             let total = all.len();
             let now = keybook_core::model::now_us();

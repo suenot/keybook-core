@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+
+### Added
+- Protection modes: you choose how often KeyBook asks. `keybook protection manual|balanced|auto|custom`. Balanced asks for the password once in 24 hours, Auto also asks for the fingerprint only once in 24 hours for each secret and program, Custom takes your own periods (every time, 1, 8 or 24 hours, until a restart). A vault you already have stays in Manual, which asks as before; a new vault starts in Balanced.
+- One background process, `keybook agent`, keeps the opened vault for all KeyBook programs, so a password given once serves every agent session and every command. It starts by itself and keeps everything in memory only.
+- `keybook lock` forgets the open key and every confirmation for all programs at once.
+- The fingerprint prompt and the access log name the program that asks (by its signature on macOS). A secret released without a question is logged as `remembered`.
+- Library: modules `agent`, `policy`, `caller`, `audit`; `Vault::adopt`.
+
+### Changed
+- `keybook recovery-key`, `import`, `rm` and `scrub-urls` need a fingerprint, because they open the whole vault. A password typed for the same command counts for import, rm and scrub-urls. Without a fingerprint reader the password is asked instead.
+- The pause after three refused requests counts for all programs together. Before, each agent session had its own counter.
+- `envvars::select` returns `Var { id, name, value }`; `envvars::audit` became `audit::write`.
+
+### Fixed
+- The MCP tool `generate_password` returns `public_key` for RSA key pairs and wallet phrases, as its description says.
+
 ## [0.14.0] - 2026-12-17
 
 ### Added

@@ -20,7 +20,7 @@ impl Reason {
     fn text(self) -> &'static str {
         match self {
             Reason::Cli => "Enter your KeyBook password to open the vault.",
-            Reason::Agent => "An AI agent asks to use your KeyBook vault. Enter your KeyBook password to open it for this session.",
+            Reason::Agent => "An AI agent asks to use your KeyBook vault. Enter your KeyBook password to open it.",
         }
     }
 }
@@ -39,10 +39,7 @@ fn terminal(label: &str) -> Result<Option<SecretString>> {
 /// Asks once. None when the user cancels (or enters nothing in the terminal).
 fn ask(text: &'static str) -> Result<Option<SecretString>> {
     if has_terminal() {
-        if text == RETRY {
-            eprintln!("Wrong password.");
-        }
-        return terminal("KeyBook password: ");
+        return terminal_password(text == RETRY);
     }
     dialog(text)
 }
@@ -91,6 +88,25 @@ fn dialog(text: &'static str) -> Result<Option<SecretString>> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn dialog(_: &'static str) -> Result<Option<SecretString>> {
     bail!("run KeyBook in a terminal: it needs the password of the key file")
+}
+
+/// The password from the system dialog, wherever this runs. None when the user cancels. `again`:
+/// the one before was wrong.
+pub fn dialog_password(reason: Reason, again: bool) -> Result<Option<SecretString>> {
+    // Test hook, debug builds only, as in `auth`: with a pretended finger there is nobody to type.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("KEYBOOK_TEST_AUTH").is_some() {
+        return Ok(None);
+    }
+    dialog(if again { RETRY } else { reason.text() })
+}
+
+/// The password typed in the terminal. None when nothing was typed.
+pub fn terminal_password(again: bool) -> Result<Option<SecretString>> {
+    if again {
+        eprintln!("Wrong password.");
+    }
+    terminal("KeyBook password: ")
 }
 
 /// Opens a locked key file, asking up to three times. Does nothing when the key is already open,
